@@ -13,6 +13,7 @@
 #include "common/logger.hpp"
 #include "common/time.hpp"
 #include "server/book_message.hpp"
+#include "strategy/strategy_runner.hpp"
 
 using namespace de;
 
@@ -148,7 +149,12 @@ int main(int argc, char** argv) {
         o.rpc_rate_per_sec = cfg.rpc_rate_per_sec;
         o.rpc_burst = cfg.rpc_burst;
         app.client = std::make_unique<deribit::Client>(std::move(o));
+        app.strategies = std::make_unique<strategy::StrategyRunner>(*app.client);
         app.client->set_book_handler([&app](const OrderBook& b, std::int64_t recv_ns) { app.on_book(b, recv_ns); });
+        app.client->set_notification_handler([&app](std::string_view ch, const boost::json::value& data,
+                                                    std::int64_t recv_ns) { app.on_notification(ch, data, recv_ns); });
+        app.client->set_timer_handler([&app](std::int64_t now) { app.strategies->on_timer(now); },
+                                      std::chrono::milliseconds(100));
         app.client->set_state_handler([](deribit::ConnectionState s, bool authed) {
             LOG_INFO("deribit state: {}{}", deribit::to_string(s), authed ? " (authenticated)" : "");
         });
@@ -207,6 +213,7 @@ int main(int argc, char** argv) {
 
     stop_synthetic = true;
     if (synthetic_thread.joinable()) synthetic_thread.join();
+    app.stop_strategy();  // on_stop runs while the connection is still up (e.g. to cancel orders)
     app.server->stop();
     if (app.client) app.client->stop();
     LOG_INFO("deribit_engine stopped");

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/config.hpp"
@@ -15,6 +16,7 @@
 #include "deribit/client.hpp"
 #include "deribit/order_book.hpp"
 #include "server/md_server.hpp"
+#include "strategy/strategy_runner.hpp"
 
 namespace de {
 
@@ -39,7 +41,14 @@ struct App {
     Config cfg;
     std::size_t depth = 10;
     std::unique_ptr<deribit::Client> client;  // null in --synthetic mode
+    // Pluggable strategy host, created with the client (so also null in --synthetic mode).
+    // Declared after `client`: it must be destroyed first.
+    std::unique_ptr<strategy::StrategyRunner> strategies;
     std::unique_ptr<MarketDataServer> server;
+
+    // Subscriptions taken for the enabled strategy (CLI/main thread only).
+    std::vector<std::string> strategy_books, strategy_channels;
+    void stop_strategy();
 
     // Book subscriptions are reference-counted: the CLI and every server client can
     // each hold one, and Deribit is only unsubscribed when the last one goes away.
@@ -54,8 +63,9 @@ struct App {
 
     LoopBench loop;
 
-    // Runs on the Deribit I/O thread for every applied book update.
+    // Run on the Deribit I/O thread: every applied book update / every non-book notification.
     void on_book(const OrderBook& book, std::int64_t recv_ns);
+    void on_notification(std::string_view channel, const boost::json::value& data, std::int64_t recv_ns);
     void print_stats();
 };
 

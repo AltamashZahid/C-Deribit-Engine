@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
@@ -113,9 +115,13 @@ class Client {
 public:
     // Called on the I/O thread after every book snapshot/change has been applied.
     using BookHandler = std::function<void(const OrderBook& book, std::int64_t recv_ns)>;
-    // Called on the I/O thread for subscription channels other than book.*.
-    using NotificationHandler = std::function<void(const std::string& channel, const boost::json::value& data)>;
+    // Called on the I/O thread for subscription channels other than book.*. `data` lives in
+    // the frame arena and is only valid for the duration of the call: copy what you keep.
+    using NotificationHandler =
+        std::function<void(std::string_view channel, const boost::json::value& data, std::int64_t recv_ns)>;
     using StateHandler = std::function<void(ConnectionState state, bool authenticated)>;
+    // Called on the I/O thread every `period` (see set_timer_handler).
+    using TimerHandler = std::function<void(std::int64_t now_ns)>;
 
     explicit Client(ClientOptions options);
     ~Client();
@@ -126,9 +132,16 @@ public:
     void set_book_handler(BookHandler handler);
     void set_notification_handler(NotificationHandler handler);
     void set_state_handler(StateHandler handler);
+    // Periodic callback on the I/O thread, independent of the connection state.
+    void set_timer_handler(TimerHandler handler, std::chrono::milliseconds period);
 
     void start();
     void stop();  // graceful close, fails outstanding requests, joins the I/O thread
+
+    // Queues `fn` to run on the I/O thread (never inline). Returns false, without running
+    // it, if the client is stopped. Handlers still queued when the client stops are dropped.
+    bool post(std::function<void()> fn);
+    bool on_io_thread() const noexcept;
 
     // Generic JSON-RPC call. `origin_ns` (optional) is the timestamp of the event that
     // caused this request; the time from it until the request is serialised and ready to
@@ -138,9 +151,11 @@ public:
 
     void place_order(const OrderRequest& order, RpcCallback cb, std::int64_t origin_ns = 0);
     std::future<RpcResult> place_order(const OrderRequest& order);
+    void cancel(const std::string& order_id, RpcCallback cb, std::int64_t origin_ns = 0);
     std::future<RpcResult> cancel(const std::string& order_id);
     std::future<RpcResult> cancel_all(const std::string& instrument = {});
     std::future<RpcResult> cancel_by_label(const std::string& label);
+    void edit(const std::string& order_id, double amount, double price, RpcCallback cb, std::int64_t origin_ns = 0);
     std::future<RpcResult> edit(const std::string& order_id, double amount, double price);
     std::future<RpcResult> get_order_book(const std::string& instrument, int depth);
     std::future<RpcResult> get_positions(const std::string& currency, const std::string& kind = {});

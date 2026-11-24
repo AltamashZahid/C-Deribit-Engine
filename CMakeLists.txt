@@ -29,6 +29,8 @@ add_library(engine_core STATIC
   src/deribit/tls_roots.cpp
   src/server/book_message.cpp
   src/server/md_server.cpp
+  src/strategy/strategy_runner.cpp
+  src/strategy/top_of_book_logger.cpp
 )
 target_include_directories(engine_core PUBLIC src)
 target_link_libraries(engine_core PUBLIC Boost::json OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
@@ -76,6 +78,7 @@ add_executable(unit_tests
   tests/test_order_book.cpp
   tests/test_md_server.cpp
   tests/test_client.cpp
+  tests/test_strategy.cpp
 )
 target_link_libraries(unit_tests PRIVATE engine_core)
 add_test(NAME unit_tests COMMAND unit_tests)

@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdio>
 #include <format>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "common/logger.hpp"
 #include "common/time.hpp"
 #include "server/book_message.hpp"
+#include "strategy/top_of_book_logger.hpp"
 
 namespace de {
 
@@ -55,13 +58,17 @@ void App::on_book(const OrderBook& book, std::int64_t recv_ns) {
             recv_ns);
     }
 
-    // 2. Fan out to local WebSocket clients (serialised once, shared by all of them).
+    // 2. Pluggable strategy, still ahead of the fan-out so its orders aren't delayed by
+    //    serialising messages for local clients. Orders it sends carry recv_ns.
+    if (strategies) strategies->on_book(book, recv_ns);
+
+    // 3. Fan out to local WebSocket clients (serialised once, shared by all of them).
     if (server->subscriber_count(book.instrument()) > 0) {
         auto msg = std::make_shared<const std::string>(build_book_message(book, depth, recv_ns));
         server->publish(book.instrument(), std::move(msg), recv_ns);
     }
 
-    // 3. Keep a small copy of the top of book for the CLI's "top" command.
+    // 4. Keep a small copy of the top of book for the CLI's "top" command.
     TopOfBook t;
     t.change_id = book.change_id();
     t.exch_ts_ms = book.timestamp_ms();
@@ -69,6 +76,25 @@ void App::on_book(const OrderBook& book, std::int64_t recv_ns) {
     book.top(BookSide::Ask, 10, t.asks);
     std::lock_guard lock(top_mu);
     tops[book.instrument()] = std::move(t);
+}
+
+void App::on_notification(std::string_view channel, const json::value& data, std::int64_t recv_ns) {
+    if (strategies) strategies->on_notification(channel, data, recv_ns);
+}
+
+// Disables the running strategy (on_stop runs on the I/O thread) and drops the
+// subscriptions that were taken for it.
+void App::stop_strategy() {
+    if (strategies) {
+        auto f = strategies->disable();
+        if (f.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            LOG_WARN("strategy did not stop within 5 s");
+    }
+    for (const auto& inst : strategy_books) release_book(inst);
+    if (client)
+        for (const auto& ch : strategy_channels) client->unsubscribe(ch);
+    strategy_books.clear();
+    strategy_channels.clear();
 }
 
 void App::print_stats() {
@@ -101,6 +127,9 @@ void App::print_stats() {
                 static_cast<unsigned long long>(ss.publishes.load()), static_cast<unsigned long long>(ss.messages_out.load()),
                 static_cast<unsigned long long>(ss.bytes_out.load()), static_cast<unsigned long long>(ss.conflated.load()),
                 static_cast<unsigned long long>(ss.slow_consumer_drops.load()));
+    if (strategies)
+        std::printf("strategy: active=%s errors=%llu\n", strategies->active() ? "yes" : "no",
+                    static_cast<unsigned long long>(strategies->errors()));
     std::printf("logger: written=%llu dropped=%llu\n", static_cast<unsigned long long>(Logger::instance().written()),
                 static_cast<unsigned long long>(Logger::instance().dropped()));
 }
@@ -215,6 +244,11 @@ constexpr const char* kHelp = R"(commands:
   call <method> [json-params]              raw JSON-RPC call, e.g. call public/ticker {"instrument_name":"BTC-PERPETUAL"}
   bench orders <instrument> [count]        place + cancel post-only orders, report round-trip latency
   bench loop <instrument> [count]          on a book update: send an order, measure tick-to-send and tick-to-ack
+  strategy list                            available strategies
+  strategy on toplog <instrument> [probe]  log best bid/ask + order/trade updates; 'probe' also rests one
+                                           post-only buy 1% under the bid (cancelled on 'strategy off')
+  strategy off                             disable the running strategy
+  strategy status                          what is running and its counters
   stats                                    latency histograms and counters
   reset                                    clear latency histograms
   log <debug|info|warn|error>              change log level
@@ -323,6 +357,64 @@ void bench_loop(App& app, const std::string& inst, int count) {
     std::puts(app.client->tick_to_send_latency().summary("tick-to-send (engine)").c_str());
     std::puts(app.client->socket_write_latency().summary("socket write (OS)").c_str());
     std::puts(app.loop.tick_to_ack.summary("tick-to-ack").c_str());
+}
+
+// ---- strategies ---------------------------------------------------------------------------
+
+template <class T>
+bool wait_ready(std::future<T>& f) {
+    if (f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) return true;
+    std::puts("no answer from the Deribit I/O thread within 5 s");
+    return false;
+}
+
+void strategy_command(App& app, const std::vector<std::string>& w) {
+    const std::string sub = w.size() >= 2 ? w[1] : "status";
+    if (sub == "list") {
+        std::puts("  toplog   log best bid/ask of one instrument and the account's order/trade updates on it");
+    } else if (sub == "status") {
+        auto f = app.strategies->status();
+        if (!wait_ready(f)) return;
+        const auto s = f.get();
+        std::puts(s.empty() ? "no strategy enabled" : s.c_str());
+    } else if (sub == "off" || sub == "disable") {
+        const bool was_active = app.strategies->active();
+        app.stop_strategy();
+        std::puts(was_active ? "strategy disabled" : "no strategy enabled");
+    } else if ((sub == "on" || sub == "enable") && w.size() >= 4 && w[2] == "toplog") {
+        strategy::TopOfBookLogger::Options o;
+        o.instrument = w[3];
+        for (std::size_t i = 4; i < w.size(); ++i) {
+            if (w[i] == "probe") o.probe = true;
+            else return (void)std::printf("unknown option %s\n", w[i].c_str());
+        }
+        const bool creds = app.client->has_credentials();
+        if (o.probe) {
+            if (!creds) return (void)std::puts("probe needs DERIBIT_CLIENT_ID / DERIBIT_CLIENT_SECRET");
+            auto info = app.client->get_instrument(o.instrument).get();
+            if (report_error(info)) return;
+            const auto& i = info.result.as_object();
+            o.tick_size = i.at("tick_size").to_number<double>();
+            o.probe_amount = i.at("min_trade_amount").to_number<double>();
+        }
+        auto s = std::make_shared<strategy::TopOfBookLogger>(std::move(o));
+        // Read the configuration before handing the strategy to the I/O thread.
+        auto books = s->instruments();
+        auto channels = creds ? s->channels() : std::vector<std::string>{};
+
+        app.stop_strategy();  // replace whatever was running, with its subscriptions
+        auto f = app.strategies->enable(s);
+        if (!wait_ready(f)) return;
+        if (!f.get()) return (void)std::puts("strategy failed to start (see log)");
+        for (const auto& inst : books) app.acquire_book(inst);
+        for (const auto& ch : channels) app.client->subscribe(ch);
+        app.strategy_books = std::move(books);
+        app.strategy_channels = std::move(channels);
+        std::printf("strategy toplog enabled on %s%s\n", w[3].c_str(),
+                    creds ? "" : " (no credentials: order/trade updates disabled)");
+    } else {
+        std::puts("usage: strategy list | on toplog <instrument> [probe] | off | status");
+    }
 }
 
 // ---- command dispatch -------------------------------------------------------------------
@@ -497,6 +589,8 @@ void handle(App& app, const std::vector<std::string>& w, const std::string& line
         const int count = std::clamp(std::stoi(arg(3, "20")), 1, 1000);
         if (w[1] == "orders") bench_orders(app, w[2], count);
         else bench_loop(app, w[2], count);
+    } else if (cmd == "strategy") {
+        strategy_command(app, w);
     } else {
         std::puts("unknown command or missing arguments (type: help)");
     }

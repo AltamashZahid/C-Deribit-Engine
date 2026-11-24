@@ -33,6 +33,16 @@ WebSocket server.
 - Built-in WebSocket server: clients subscribe per instrument and get a top-10 snapshot on every update
 - Demand-driven: the engine streams an instrument from Deribit only while someone is subscribed (reference-counted)
 
+**Strategies**
+- Pluggable `Strategy` interface ([strategy.hpp](src/strategy/strategy.hpp)): `on_book`, `on_order_update`, `on_trade`, `on_timer`,
+  with a small context for `place_order` / `cancel` / `edit` / `cancel_by_label`
+- Every callback runs on the Deribit I/O thread, before the market-data fan-out: no locks and no thread hop between a book
+  update and the order it triggers. Orders are stamped with the triggering frame's receive time, so they show up in tick-to-send.
+- Enable, disable or swap a strategy at runtime from the CLI. A strategy that throws is logged and disabled, and responses
+  arriving after a strategy stopped are dropped instead of reaching a destroyed object.
+- Example: `toplog` logs best bid/ask changes plus the account's order and trade updates. It places nothing by default;
+  `probe` rests one post-only order 1% under the bid and cancels it on stop.
+
 **Reliability**
 - Reconnect with exponential backoff and jitter. Re-authenticates and resubscribes automatically.
 - Requests made while disconnected are queued and sent after reconnect. Requests in flight when the link
@@ -110,6 +120,9 @@ Sanitizers: `-DDE_ENABLE_ASAN=ON` (Address + UB) or `-DDE_ENABLE_TSAN=ON`.
 > top ETH-PERPETUAL
 > bench orders BTC-PERPETUAL 20
 > bench loop BTC-PERPETUAL 20
+> strategy on toplog BTC-PERPETUAL   # add 'probe' to also rest one passive order
+> strategy status
+> strategy off
 > stats
 ```
 Run `help` for the full list. Run `deribit_engine --help` for flags: headless `--no-cli`, `--subscribe`,
@@ -144,13 +157,16 @@ Every update of a subscribed instrument then arrives as a full top-of-book snaps
 
 ## Tests
 
-`./build/unit_tests` runs 36 tests in about 2 s. They cover:
+`./build/unit_tests` runs 47 tests in about 3 s. They cover:
 - **Order book:** model-checked against `std::map` over 50k random operations. Also sequence-gap, crossed-book and malformed-message handling.
 - **Deribit client:** tested against a **local fake Deribit server that speaks real TLS** with a self-signed certificate
   generated at test time. Covers auth ordering, exchange errors, rate-limit retry, request timeout, gap → resubscribe,
   reconnect + resubscribe with in-flight requests failed, heartbeat replies, and shutdown.
 - **Market data server:** subscribe/fan-out/demand ref-counting, protocol errors, conflation for a slow consumer,
   dropping a client that never reads, and prompt shutdown.
+- **Strategies:** against the same fake server: book callbacks on the I/O thread, orders recorded in tick-to-send,
+  `user.orders` / `user.trades` routing, the timer, a throwing strategy being disabled, late responses dropped after
+  disable, and the example strategy's probe order and cancel-on-stop.
 - **Utilities:** histogram accuracy and concurrency, a 4-producer/4-consumer MPMC exactly-once check, token bucket, and `.env` parsing.
 
 CI runs them on Linux (GCC; Clang with ASan+UBSan; Clang with TSan) and on Windows (MSYS2).
@@ -161,9 +177,10 @@ CI runs them on Linux (GCC; Clang with ASan+UBSan; Clang with TSan) and on Windo
 src/common/   logger (async, lock-free queue), latency histogram, MPMC queue, token bucket, config/.env
 src/deribit/  client (TLS WebSocket JSON-RPC), order book, book feed (snapshot/change/gap logic), TLS roots
 src/server/   market data WebSocket server, book message serialisation
+src/strategy/ Strategy interface + context, StrategyRunner (event routing, lifecycle), example toplog strategy
 src/app/      deribit_engine executable: wiring, CLI, live benchmarks
 bench/        engine_bench, md_client_bench
-tests/        unit + integration tests (fake TLS Deribit server)
+tests/        unit + integration tests (fake TLS Deribit server in fake_deribit.hpp)
 ```
 
 See [GUIDE.md](GUIDE.md) for a walkthrough of the design and the reasoning behind each decision.

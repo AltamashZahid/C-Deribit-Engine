@@ -143,13 +143,16 @@ struct ClientImpl {
     Client::BookHandler book_handler;
     Client::NotificationHandler notification_handler;
     Client::StateHandler state_handler;
+    Client::TimerHandler timer_handler;
+    std::chrono::milliseconds timer_period{0};
 
     LatencyHistogram order_lat, rpc_lat, md_lat, t2s_lat, socket_lat;
     ClientStats stats;
 
     // ---- I/O-thread-only state -------------------------------------------------------
     tcp::resolver resolver{io};
-    asio::steady_timer sweep_timer{io}, reconnect_timer{io}, throttle_timer{io}, refresh_timer{io}, stop_guard{io};
+    asio::steady_timer sweep_timer{io}, reconnect_timer{io}, throttle_timer{io}, refresh_timer{io}, stop_guard{io},
+        user_timer{io};
     std::shared_ptr<Connection> conn;
     std::uint64_t next_conn_id = 1;
     std::uint64_t next_request_id = 1;
@@ -320,6 +323,7 @@ struct ClientImpl {
     void begin_shutdown() {
         stopping = true;
         sweep_timer.cancel();
+        user_timer.cancel();
         reconnect_timer.cancel();
         throttle_timer.cancel();
         refresh_timer.cancel();
@@ -446,7 +450,7 @@ struct ClientImpl {
         if (!channel.starts_with("book.")) {
             if (notification_handler) {
                 try {
-                    notification_handler(std::string(channel), data);
+                    notification_handler(channel, data, recv_ns);
                 } catch (const std::exception& e) {
                     LOG_ERROR("notification handler threw: {}", e.what());
                 }
@@ -637,6 +641,25 @@ struct ClientImpl {
 
     // ---- periodic housekeeping ----------------------------------------------------------
 
+    // Fixed-rate schedule (next = previous deadline + period), so a slow handler doesn't
+    // make the timer drift; if the handler overran by a whole period, skip ahead.
+    void start_user_timer() {
+        if (!timer_handler || timer_period.count() <= 0) return;
+        const auto now = asio::steady_timer::clock_type::now();
+        auto next = user_timer.expiry() + timer_period;
+        if (next <= now) next = now + timer_period;
+        user_timer.expires_at(next);
+        user_timer.async_wait([this](beast::error_code ec) {
+            if (ec || stopping) return;
+            try {
+                timer_handler(now_ns());
+            } catch (const std::exception& e) {
+                LOG_ERROR("timer handler threw: {}", e.what());
+            }
+            start_user_timer();
+        });
+    }
+
     void start_sweep() {
         sweep_timer.expires_after(100ms);
         sweep_timer.async_wait([this](beast::error_code ec) {
@@ -803,6 +826,25 @@ Client::~Client() { stop(); }
 void Client::set_book_handler(BookHandler handler) { impl_->book_handler = std::move(handler); }
 void Client::set_notification_handler(NotificationHandler handler) { impl_->notification_handler = std::move(handler); }
 void Client::set_state_handler(StateHandler handler) { impl_->state_handler = std::move(handler); }
+void Client::set_timer_handler(TimerHandler handler, std::chrono::milliseconds period) {
+    impl_->timer_handler = std::move(handler);
+    impl_->timer_period = period;
+}
+
+bool Client::post(std::function<void()> fn) {
+    auto& m = *impl_;
+    if (!fn || m.stopped_public.load(std::memory_order_acquire)) return false;
+    asio::post(m.io, [fn = std::move(fn)] {
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            LOG_ERROR("posted handler threw: {}", e.what());
+        }
+    });
+    return true;
+}
+
+bool Client::on_io_thread() const noexcept { return impl_->io.get_executor().running_in_this_thread(); }
 
 void Client::start() {
     auto& m = *impl_;
@@ -821,6 +863,8 @@ void Client::start() {
     });
     asio::post(m.io, [&m] {
         m.start_sweep();
+        m.user_timer.expires_at(asio::steady_timer::clock_type::now());
+        m.start_user_timer();
         m.connect();
     });
 }
@@ -877,6 +921,14 @@ void Client::place_order(const OrderRequest& order, RpcCallback cb, std::int64_t
 
 std::future<RpcResult> Client::place_order(const OrderRequest& order) {
     return call(order_method(order.side), order_params(order));
+}
+
+void Client::cancel(const std::string& order_id, RpcCallback cb, std::int64_t origin_ns) {
+    call("private/cancel", {{"order_id", order_id}}, std::move(cb), origin_ns);
+}
+
+void Client::edit(const std::string& order_id, double amount, double price, RpcCallback cb, std::int64_t origin_ns) {
+    call("private/edit", {{"order_id", order_id}, {"amount", amount}, {"price", price}}, std::move(cb), origin_ns);
 }
 
 std::future<RpcResult> Client::cancel(const std::string& order_id) {
