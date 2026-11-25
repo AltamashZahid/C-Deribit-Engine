@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
@@ -25,6 +26,8 @@ inline constexpr int disconnected = -2;       // connection dropped while the re
 inline constexpr int not_authenticated = -3;  // private method without (valid) credentials
 inline constexpr int shutting_down = -4;
 inline constexpr int bad_response = -5;
+inline constexpr int invalid_request = -6;  // rejected locally before sending (e.g. bad idempotency key)
+inline constexpr int unverifiable = -7;     // idempotent order whose outcome can no longer be checked
 inline constexpr int too_many_requests = 10028;  // Deribit's rate-limit error
 }  // namespace errc
 
@@ -37,6 +40,9 @@ struct RpcResult {
     boost::json::value result;      // the JSON-RPC "result" when ok()
     std::optional<RpcError> error;  // set on failure
     std::int64_t latency_ns = 0;    // request written to the socket -> response parsed
+    // Idempotent orders: true when nothing was sent because this key's order had already
+    // been placed; `result` is that order ({"order": {...}}).
+    bool replayed = false;
     bool ok() const noexcept { return !error.has_value(); }
 };
 
@@ -54,6 +60,20 @@ struct OrderRequest {
     bool post_only = false;
     bool reduce_only = false;
     std::string time_in_force;      // "good_til_cancelled" (default), "immediate_or_cancel", ...
+
+    // Optional idempotency key: an order with a given key is placed on the exchange at most
+    // once. Up to 64 printable characters without spaces (Client::make_idempotency_key makes
+    // one). It is sent as the order's Deribit label, so `label` must be left empty.
+    //  - Resubmitting a key whose order was placed returns that order (RpcResult::replayed)
+    //    without sending anything; resubmitting while it is in flight shares its outcome.
+    //  - A definite rejection (an exchange error, or never sent) frees the key for a retry.
+    //  - If the outcome is unknown (timeout / connection lost), a resubmit is held until it
+    //    is known: the order is sent with valid_until, so once that time has passed the
+    //    exchange can no longer execute it, and private/get_order_state_by_label shows
+    //    whether it did. Found: replayed. Not found: sent again. Nothing is ever resent
+    //    without a resubmit.
+    // Keys are remembered in memory for ClientOptions::idempotency_retention_ms.
+    std::string idempotency_key;
 };
 
 struct ClientOptions {
@@ -73,6 +93,19 @@ struct ClientOptions {
     double order_burst = 10;
     double rpc_rate_per_sec = 20;
     double rpc_burst = 50;
+    // Idempotent orders (OrderRequest::idempotency_key):
+    int order_valid_ms = 0;        // valid_until = exchange time + this; 0 = request_timeout_ms
+    int clock_margin_ms = 1000;    // extra wait past valid_until before trusting a "not found"
+    std::int64_t idempotency_retention_ms = 24LL * 3600 * 1000;  // how long settled keys are remembered
+};
+
+// One remembered idempotency key (see Client::idempotency_entries).
+struct IdempotencyEntry {
+    std::string key;
+    std::string state;     // in_flight | placed | unknown | checking | unverifiable
+    std::string order_id;  // when placed
+    std::int64_t age_ms = 0;
+    std::size_t waiting = 0;  // resubmits waiting for the outcome
 };
 
 enum class ConnectionState { Idle, Connecting, Connected, Disconnected, Stopped };
@@ -88,6 +121,8 @@ struct ClientStats {
     std::atomic<std::uint64_t> timeouts{0};
     std::atomic<std::uint64_t> rate_limit_retries{0};
     std::atomic<std::uint64_t> throttled{0};
+    std::atomic<std::uint64_t> idem_replays{0};   // resubmits answered without sending
+    std::atomic<std::uint64_t> idem_lookups{0};   // get_order_state_by_label checks after an unknown outcome
 };
 
 namespace detail {
@@ -151,6 +186,10 @@ public:
 
     void place_order(const OrderRequest& order, RpcCallback cb, std::int64_t origin_ns = 0);
     std::future<RpcResult> place_order(const OrderRequest& order);
+    // "<prefix>-<random per process>-<counter>": unique across calls and restarts.
+    static std::string make_idempotency_key(std::string_view prefix = "de");
+    // Snapshot of the remembered idempotency keys (taken on the I/O thread).
+    std::future<std::vector<IdempotencyEntry>> idempotency_entries();
     void cancel(const std::string& order_id, RpcCallback cb, std::int64_t origin_ns = 0);
     std::future<RpcResult> cancel(const std::string& order_id);
     std::future<RpcResult> cancel_all(const std::string& instrument = {});

@@ -112,13 +112,16 @@ void App::print_stats() {
     if (client) {
         const auto& s = client->stats();
         std::printf("deribit: state=%s auth=%s msgs_in=%llu bytes_in=%llu book_updates=%llu resyncs=%llu connects=%llu "
-                    "disconnects=%llu timeouts=%llu throttled=%llu rate_limit_retries=%llu\n",
+                    "disconnects=%llu timeouts=%llu throttled=%llu rate_limit_retries=%llu idem_replays=%llu "
+                    "idem_lookups=%llu\n",
                     std::string(deribit::to_string(client->state())).c_str(), client->authenticated() ? "yes" : "no",
                     static_cast<unsigned long long>(s.messages_in.load()), static_cast<unsigned long long>(s.bytes_in.load()),
                     static_cast<unsigned long long>(s.book_updates.load()), static_cast<unsigned long long>(s.book_resyncs.load()),
                     static_cast<unsigned long long>(s.connects.load()), static_cast<unsigned long long>(s.disconnects.load()),
                     static_cast<unsigned long long>(s.timeouts.load()), static_cast<unsigned long long>(s.throttled.load()),
-                    static_cast<unsigned long long>(s.rate_limit_retries.load()));
+                    static_cast<unsigned long long>(s.rate_limit_retries.load()),
+                    static_cast<unsigned long long>(s.idem_replays.load()),
+                    static_cast<unsigned long long>(s.idem_lookups.load()));
     }
     const auto& ss = server->stats();
     std::printf("server: sessions_active=%lld sessions_total=%llu publishes=%llu msgs_out=%llu bytes_out=%llu conflated=%llu "
@@ -231,8 +234,11 @@ double to_double(const std::string& s) {
 constexpr const char* kHelp = R"(commands:
   instruments <currency> [kind]            list instruments (kind: future, option, spot, ...)
   book <instrument> [depth]                order book snapshot from Deribit
-  buy  <instrument> <amount> <price|market> [post_only] [label=NAME]
-  sell <instrument> <amount> <price|market> [post_only] [label=NAME]
+  buy  <instrument> <amount> <price|market> [post_only] [label=NAME | key=NAME|auto]
+  sell <instrument> <amount> <price|market> [post_only] [label=NAME | key=NAME|auto]
+                                           key = idempotency key: placed at most once; after a timeout or
+                                           disconnect, repeat the same command to retry safely
+  keys                                     idempotency keys the engine remembers, and their state
   modify <order_id> <amount> <price>       edit an open order
   cancel <order_id>                        cancel one order
   cancel_all [instrument]                  cancel all orders (optionally one instrument)
@@ -453,6 +459,14 @@ void handle(App& app, const std::vector<std::string>& w, const std::string& line
         }
     } else if (!needs_client(app)) {
         return;
+    } else if (cmd == "keys") {
+        auto f = app.client->idempotency_entries();
+        if (!wait_ready(f)) return;
+        const auto entries = f.get();
+        for (const auto& e : entries)
+            std::printf("  %-40s %-12s order=%-14s age=%llds waiting=%zu\n", e.key.c_str(), e.state.c_str(),
+                        e.order_id.empty() ? "-" : e.order_id.c_str(), static_cast<long long>(e.age_ms / 1000), e.waiting);
+        std::printf("%zu idempotency key(s)\n", entries.size());
     } else if (cmd == "instruments" && w.size() >= 2) {
         auto r = app.client->get_instruments(w[1], arg(2)).get();
         if (report_error(r)) return;
@@ -490,11 +504,15 @@ void handle(App& app, const std::vector<std::string>& w, const std::string& line
         for (std::size_t i = 4; i < w.size(); ++i) {
             if (w[i] == "post_only") o.post_only = true;
             else if (w[i].starts_with("label=")) o.label = w[i].substr(6);
+            else if (w[i] == "key=auto") o.idempotency_key = deribit::Client::make_idempotency_key("cli");
+            else if (w[i].starts_with("key=")) o.idempotency_key = w[i].substr(4);
             else return (void)std::printf("unknown option %s\n", w[i].c_str());
         }
+        if (!o.idempotency_key.empty()) std::printf("idempotency key %s\n", o.idempotency_key.c_str());
         auto r = app.client->place_order(o).get();
         if (report_error(r)) return;
         const auto& res = r.result.as_object();
+        if (r.replayed) std::puts("  already placed with this key - nothing sent; original order:");
         print_order(res.at("order").as_object());
         if (const auto* trades = res.if_contains("trades"); trades && trades->is_array() && !trades->get_array().empty())
             std::printf("  %zu trade(s)\n", trades->get_array().size());

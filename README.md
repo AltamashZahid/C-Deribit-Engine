@@ -33,6 +33,19 @@ WebSocket server.
 - Built-in WebSocket server: clients subscribe per instrument and get a top-10 snapshot on every update
 - Demand-driven: the engine streams an instrument from Deribit only while someone is subscribed (reference-counted)
 
+**Idempotent orders**
+- An order with an idempotency key (`OrderRequest::idempotency_key`, CLI `key=NAME`) is placed on the exchange **at most once**,
+  however often it is resubmitted. Deribit has no server-side idempotency key, so the engine builds one from three primitives:
+  the key is sent as the order's `label`, every keyed order carries `valid_until`, and `private/get_order_state_by_label`
+  shows afterwards whether an order with that label exists.
+- Resubmitting a placed key returns the original order without sending anything; resubmitting while it is in flight shares
+  its outcome; an exchange rejection frees the key for a retry.
+- When the outcome is unknown (timeout, connection lost) a resubmit is held until `valid_until` has passed, which is the point
+  from which the exchange can no longer execute the order. Then the label is looked up: found means it is replayed, not found
+  means it provably never executed and only then is it sent again. The engine also does this check by itself after reconnecting.
+- Limits: keys live in memory (24 h by default), and the label lookup only sees orders closed in the last 30 minutes, so an outcome
+  that stays unknown longer than that is reported as unverifiable rather than guessed.
+
 **Strategies**
 - Pluggable `Strategy` interface ([strategy.hpp](src/strategy/strategy.hpp)): `on_book`, `on_order_update`, `on_trade`, `on_timer`,
   with a small context for `place_order` / `cancel` / `edit` / `cancel_by_label`
@@ -112,6 +125,8 @@ Sanitizers: `-DDE_ENABLE_ASAN=ON` (Address + UB) or `-DDE_ENABLE_TSAN=ON`.
 > instruments BTC future
 > book BTC-PERPETUAL 5
 > buy BTC-PERPETUAL 10 60000 post_only label=test     # amount in USD for inverse perpetuals
+> buy BTC-PERPETUAL 10 60000 post_only key=my-order-1 # idempotent: repeat after a timeout to retry safely
+> keys                                                # remembered idempotency keys and their state
 > orders
 > modify <order_id> 20 60500
 > cancel <order_id>
@@ -157,13 +172,17 @@ Every update of a subscribed instrument then arrives as a full top-of-book snaps
 
 ## Tests
 
-`./build/unit_tests` runs 47 tests in about 3 s. They cover:
+`./build/unit_tests` runs 56 tests in about 6 s. They cover:
 - **Order book:** model-checked against `std::map` over 50k random operations. Also sequence-gap, crossed-book and malformed-message handling.
 - **Deribit client:** tested against a **local fake Deribit server that speaks real TLS** with a self-signed certificate
   generated at test time. Covers auth ordering, exchange errors, rate-limit retry, request timeout, gap → resubscribe,
   reconnect + resubscribe with in-flight requests failed, heartbeat replies, and shutdown.
 - **Market data server:** subscribe/fan-out/demand ref-counting, protocol errors, conflation for a slow consumer,
   dropping a client that never reads, and prompt shutdown.
+- **Idempotent orders:** the fake server gets a small matching engine that records accepted orders by label. Tests check
+  that each key is placed once across a resubmit, concurrent duplicates, an ack lost to a disconnect (found, not resent), an order
+  lost before the exchange (resent only after `valid_until`), a timeout, a rejection (key freed), and a key reused for a
+  different order (refused). Run just these with `./build/unit_tests idempoten`.
 - **Strategies:** against the same fake server: book callbacks on the I/O thread, orders recorded in tick-to-send,
   `user.orders` / `user.trades` routing, the timer, a throwing strategy being disabled, late responses dropped after
   disable, and the example strategy's probe order and cancel-on-stop.

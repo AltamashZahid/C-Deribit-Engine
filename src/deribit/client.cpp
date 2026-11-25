@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <format>
+#include <optional>
 #include <random>
 #include <set>
 #include <string_view>
@@ -82,6 +84,49 @@ RpcResult make_error(int code, std::string message) {
     return r;
 }
 
+json::object order_params(const OrderRequest& o) {
+    json::object p;
+    p["instrument_name"] = o.instrument;
+    p["amount"] = o.amount;
+    p["type"] = o.type;
+    if (o.price) p["price"] = *o.price;
+    if (!o.label.empty()) p["label"] = o.label;
+    if (o.post_only) p["post_only"] = true;
+    if (o.reduce_only) p["reduce_only"] = true;
+    if (!o.time_in_force.empty()) p["time_in_force"] = o.time_in_force;
+    return p;
+}
+
+const char* order_method(OrderSide side) { return side == OrderSide::Buy ? "private/buy" : "private/sell"; }
+
+std::int64_t wall_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+// The currency get_order_state_by_label wants for an instrument:
+// BTC-PERPETUAL -> BTC, ETH-27DEC24-3000-C -> ETH, BTC_USDC-PERPETUAL / BTC_USDC -> USDC.
+std::string settlement_currency(std::string_view instrument) {
+    const auto base = instrument.substr(0, instrument.find('-'));
+    const auto us = base.find('_');
+    return std::string(us == std::string_view::npos ? base : base.substr(us + 1));
+}
+
+std::optional<std::string> idempotency_key_error(const OrderRequest& o) {
+    const auto& k = o.idempotency_key;
+    if (k.size() > 64) return "idempotency key is longer than 64 characters";
+    for (const unsigned char ch : k)
+        if (ch <= ' ' || ch >= 0x7f) return "idempotency key must be printable ASCII without spaces";
+    if (!o.label.empty()) return "idempotency key is sent as the order label; leave label empty";
+    return std::nullopt;
+}
+
+bool same_order(const OrderRequest& a, const OrderRequest& b) {
+    return a.instrument == b.instrument && a.side == b.side && a.amount == b.amount && a.type == b.type &&
+           a.price == b.price && a.post_only == b.post_only && a.reduce_only == b.reduce_only &&
+           a.time_in_force == b.time_in_force;
+}
+
 }  // namespace
 
 namespace detail {
@@ -152,7 +197,7 @@ struct ClientImpl {
     // ---- I/O-thread-only state -------------------------------------------------------
     tcp::resolver resolver{io};
     asio::steady_timer sweep_timer{io}, reconnect_timer{io}, throttle_timer{io}, refresh_timer{io}, stop_guard{io},
-        user_timer{io};
+        user_timer{io}, key_timer{io};
     std::shared_ptr<Connection> conn;
     std::uint64_t next_conn_id = 1;
     std::uint64_t next_request_id = 1;
@@ -178,6 +223,28 @@ struct ClientImpl {
     // wholesale when the frame has been handled - no per-node malloc/free on the hot path.
     std::unique_ptr<unsigned char[]> arena;
     std::mt19937 rng;
+
+    // Idempotent orders, by key (I/O thread only).
+    enum class KeyState { InFlight, Placed, Unknown, Checking, Unverifiable };
+    struct KeyWaiter {
+        RpcCallback cb;
+        std::int64_t deadline_ns = 0;
+    };
+    struct KeyEntry {
+        KeyState state = KeyState::InFlight;
+        OrderRequest order;
+        std::string currency;
+        json::value result;               // Placed: {"order": {...}, ...} as the exchange reported it
+        std::string order_id;
+        std::int64_t valid_until_ms = 0;  // exchange clock
+        std::int64_t next_check_ms = 0;   // exchange clock; backoff after a failed lookup
+        std::int64_t created_ns = 0, settled_ns = 0;
+        std::vector<KeyWaiter> waiters;   // resubmits waiting for the outcome
+    };
+    std::unordered_map<std::string, KeyEntry, StringHash, std::equal_to<>> keys;
+    std::int64_t server_offset_ms = 0;  // exchange clock - local wall clock, from responses' usOut
+    // get_order_state_by_label only sees orders closed in the last 30 min; stay well inside.
+    static constexpr std::int64_t kLookupWindowMs = 25 * 60 * 1000;
 
     bool has_credentials() const { return !opts.client_id.empty() && !opts.client_secret.empty(); }
 
@@ -324,6 +391,8 @@ struct ClientImpl {
         stopping = true;
         sweep_timer.cancel();
         user_timer.cancel();
+        key_timer.cancel();
+        fail_key_waiters(errc::shutting_down, "client is stopping");
         reconnect_timer.cancel();
         throttle_timer.cancel();
         refresh_timer.cancel();
@@ -412,6 +481,11 @@ struct ClientImpl {
     void on_response(const json::value& id_value, const json::object& obj) {
         if (!id_value.is_int64() && !id_value.is_uint64()) return;
         const auto id = id_value.to_number<std::uint64_t>();
+        // Exchange clock for valid_until. usOut is when Deribit sent this reply, so the estimate
+        // trails the true exchange time by the one-way latency: the safe direction for deciding
+        // that valid_until has passed.
+        if (const auto* us = obj.if_contains("usOut"); us && us->is_number())
+            server_offset_ms = us->to_number<std::int64_t>() / 1000 - wall_ms();
         auto it = pending.find(id);
         if (it == pending.end()) {
             LOG_DEBUG("response for unknown or expired request id {}", id);
@@ -593,6 +667,265 @@ struct ClientImpl {
         });
     }
 
+    // ---- idempotent orders ----------------------------------------------------------------
+    //
+    // State per key:  InFlight --ok--------------------------------------> Placed
+    //                     |  \--exchange error / never sent--> (key freed)
+    //                     \--timeout / connection lost--> Unknown
+    //   Unknown --valid_until + margin passed, authenticated--> Checking (get_order_state_by_label)
+    //   Checking --found--> Placed      --not found--> freed, or InFlight again if a resubmit waits
+    //   Unknown for longer than the lookup window --> Unverifiable
+    //
+    // Callbacks can resubmit inline (dispatch runs on this thread) and so modify `keys`:
+    // they are collected into a Delivery and invoked only once the map is no longer touched.
+
+    using Delivery = std::vector<std::pair<RpcCallback, RpcResult>>;
+
+    static const char* key_state_name(KeyState s) {
+        switch (s) {
+            case KeyState::InFlight: return "in_flight";
+            case KeyState::Placed: return "placed";
+            case KeyState::Unknown: return "unknown";
+            case KeyState::Checking: return "checking";
+            case KeyState::Unverifiable: return "unverifiable";
+        }
+        return "?";
+    }
+
+    std::int64_t server_now_ms() const { return wall_ms() + server_offset_ms; }
+    std::int64_t order_valid_ms() const { return opts.order_valid_ms > 0 ? opts.order_valid_ms : opts.request_timeout_ms; }
+    // Exchange time from which an unanswered order sent with this valid_until can no longer execute.
+    std::int64_t settled_by_ms(const KeyEntry& e) const { return e.valid_until_ms + opts.clock_margin_ms; }
+
+    void invoke(RpcCallback& cb, RpcResult r) {
+        if (!cb) return;
+        try {
+            cb(std::move(r));
+        } catch (const std::exception& e) {
+            LOG_ERROR("order callback threw: {}", e.what());
+        }
+    }
+    void deliver_all(Delivery& out) {
+        for (auto& [cb, r] : out) invoke(cb, std::move(r));
+    }
+
+    RpcResult replay_of(const KeyEntry& e) {
+        RpcResult r;
+        r.result = e.result;
+        r.replayed = true;
+        stats.idem_replays.fetch_add(1, std::memory_order_relaxed);
+        return r;
+    }
+
+    static std::string unverifiable_message(const std::string& key) {
+        return "outcome of the order with idempotency key " + key +
+               " can no longer be verified (sent more than 25 min ago); check open orders and order history";
+    }
+
+    void settle_placed(KeyEntry& e, json::value result) {
+        e.state = KeyState::Placed;
+        e.result = std::move(result);
+        e.order_id.clear();
+        if (const auto* o = e.result.is_object() ? e.result.get_object().if_contains("order") : nullptr; o && o->is_object())
+            if (const auto* id = o->get_object().if_contains("order_id"); id && id->is_string())
+                e.order_id = std::string(id->get_string());
+        e.settled_ns = now_ns();
+    }
+
+    void place_keyed(const OrderRequest& order, RpcCallback cb, std::int64_t origin_ns) {
+        if (stopping) return invoke(cb, make_error(errc::shutting_down, "client is stopping"));
+        auto it = keys.find(order.idempotency_key);
+        if (it == keys.end()) {
+            KeyEntry e;
+            e.order = order;
+            e.currency = settlement_currency(order.instrument);
+            e.created_ns = now_ns();
+            it = keys.emplace(order.idempotency_key, std::move(e)).first;
+            return send_keyed(it->first, std::move(cb), origin_ns);
+        }
+        KeyEntry& e = it->second;
+        if (!same_order(e.order, order))
+            return invoke(cb, make_error(errc::invalid_request,
+                                         "idempotency key " + it->first + " was already used for a different order"));
+        switch (e.state) {
+            case KeyState::Placed: return invoke(cb, replay_of(e));
+            case KeyState::Unverifiable: return invoke(cb, make_error(errc::unverifiable, unverifiable_message(it->first)));
+            case KeyState::InFlight:
+            case KeyState::Checking:
+            case KeyState::Unknown: {
+                // Wait for the outcome. An Unknown order settles once its valid_until has passed.
+                const auto settle_wait = std::max<std::int64_t>(0, settled_by_ms(e) - server_now_ms());
+                e.waiters.push_back({std::move(cb), now_ns() + ms_to_ns(opts.request_timeout_ms + settle_wait)});
+                if (e.state == KeyState::Unknown) schedule_key_checks();
+                return;
+            }
+        }
+    }
+
+    // `key` must name an entry in `keys`. May complete inline (e.g. not authenticated).
+    void send_keyed(const std::string& key, RpcCallback cb, std::int64_t origin_ns) {
+        KeyEntry& e = keys.find(key)->second;
+        e.state = KeyState::InFlight;
+        e.valid_until_ms = server_now_ms() + order_valid_ms();
+        Request r;
+        r.method = order_method(e.order.side);
+        r.params = order_params(e.order);
+        r.params["label"] = key;
+        r.params["valid_until"] = e.valid_until_ms;
+        r.origin_ns = origin_ns;
+        r.cb = [this, k = key, cb = std::move(cb)](RpcResult res) mutable { on_keyed_result(k, std::move(cb), std::move(res)); };
+        submit(std::move(r));
+    }
+
+    void on_keyed_result(const std::string& key, RpcCallback cb, RpcResult res) {
+        auto it = keys.find(key);
+        if (it == keys.end()) return invoke(cb, std::move(res));
+        KeyEntry& e = it->second;
+        Delivery out;
+        if (res.ok()) {
+            settle_placed(e, res.result);
+            out.emplace_back(std::move(cb), std::move(res));
+            for (auto& w : e.waiters) out.emplace_back(std::move(w.cb), replay_of(e));
+            e.waiters.clear();
+        } else if (res.error->code == errc::timeout || res.error->code == errc::disconnected) {
+            e.state = KeyState::Unknown;  // resubmits wait; the lookup runs once valid_until has passed
+            res.error->message += "; resubmit with the same idempotency key to retry safely";
+            out.emplace_back(std::move(cb), std::move(res));
+            schedule_key_checks();
+        } else {
+            // Definite: the exchange rejected it, or it was never sent. The key is free again.
+            for (auto& w : e.waiters) out.emplace_back(std::move(w.cb), res);
+            out.emplace(out.begin(), std::move(cb), std::move(res));
+            keys.erase(it);
+        }
+        deliver_all(out);
+    }
+
+    // Looks up every Unknown key whose valid_until (+ margin) has passed, and arms a timer for
+    // the next one. Needs an authenticated session; called again after (re)authentication.
+    void schedule_key_checks() {
+        if (stopping) return;
+        const auto now_ms = server_now_ms();
+        std::int64_t next_wait = -1;
+        std::vector<std::string> due;
+        Delivery out;
+        for (auto& [key, e] : keys) {
+            if (e.state != KeyState::Unknown) continue;
+            if (now_ms - e.valid_until_ms > kLookupWindowMs) {
+                e.state = KeyState::Unverifiable;
+                LOG_ERROR("{}", unverifiable_message(key));
+                for (auto& w : e.waiters) out.emplace_back(std::move(w.cb), make_error(errc::unverifiable, unverifiable_message(key)));
+                e.waiters.clear();
+                continue;
+            }
+            const auto ready = std::max(settled_by_ms(e), e.next_check_ms);
+            if (ready <= now_ms) {
+                if (authed && ws_open) due.push_back(key);
+                continue;
+            }
+            next_wait = next_wait < 0 ? ready - now_ms : std::min(next_wait, ready - now_ms);
+        }
+        for (const auto& k : due) check_key(k);
+        if (next_wait >= 0) {
+            key_timer.expires_after(std::chrono::milliseconds(next_wait + 1));
+            key_timer.async_wait([this](beast::error_code ec) {
+                if (!ec && !stopping) schedule_key_checks();
+            });
+        }
+        deliver_all(out);
+    }
+
+    void check_key(const std::string& key) {
+        KeyEntry& e = keys.find(key)->second;
+        e.state = KeyState::Checking;
+        stats.idem_lookups.fetch_add(1, std::memory_order_relaxed);
+        json::object p;
+        p["currency"] = e.currency;
+        p["label"] = key;
+        send_internal("private/get_order_state_by_label", std::move(p),
+                      [this, key](RpcResult r) { on_key_lookup(key, std::move(r)); });
+    }
+
+    void on_key_lookup(const std::string& key, RpcResult r) {
+        auto it = keys.find(key);
+        if (it == keys.end() || it->second.state != KeyState::Checking) return;
+        KeyEntry& e = it->second;
+        if (!r.ok() || !r.result.is_array()) {
+            e.state = KeyState::Unknown;
+            e.next_check_ms = server_now_ms() + 1000;
+            LOG_WARN("idempotency key {}: order lookup failed ({}), retrying", key,
+                     r.ok() ? std::string("unexpected reply") : r.error->message);
+            return schedule_key_checks();
+        }
+        const json::value* found = nullptr;
+        for (const auto& v : r.result.get_array()) {
+            const auto* label = v.is_object() ? v.get_object().if_contains("label") : nullptr;
+            if (label && label->is_string() && label->get_string() == key) {
+                found = &v;
+                break;
+            }
+        }
+        if (found) {
+            settle_placed(e, json::object{{"order", *found}});
+            LOG_INFO("idempotency key {}: order {} had reached the exchange; it will not be sent again", key, e.order_id);
+            Delivery out;
+            for (auto& w : e.waiters) out.emplace_back(std::move(w.cb), replay_of(e));
+            e.waiters.clear();
+            return deliver_all(out);
+        }
+        // valid_until has passed and the exchange has no order with this label: it never executed.
+        LOG_INFO("idempotency key {}: order never reached the exchange", key);
+        if (e.waiters.empty()) {
+            keys.erase(it);
+            return;
+        }
+        // A resubmit is waiting: send it now; any others share its outcome.
+        RpcCallback first = std::move(e.waiters.front().cb);
+        e.waiters.erase(e.waiters.begin());
+        send_keyed(key, std::move(first), 0);
+    }
+
+    void sweep_keys(std::int64_t now) {
+        Delivery out;
+        const auto retention = ms_to_ns(opts.idempotency_retention_ms);
+        for (auto it = keys.begin(); it != keys.end();) {
+            auto& e = it->second;
+            for (auto w = e.waiters.begin(); w != e.waiters.end();) {
+                if (w->deadline_ns <= now) {
+                    out.emplace_back(std::move(w->cb),
+                                     make_error(errc::timeout, "outcome of the order with idempotency key " + it->first +
+                                                                   " is still being verified; resubmit later"));
+                    w = e.waiters.erase(w);
+                } else {
+                    ++w;
+                }
+            }
+            const bool expired = (e.state == KeyState::Placed && now - e.settled_ns > retention) ||
+                                 (e.state == KeyState::Unverifiable && now - e.created_ns > retention);
+            if (expired && e.waiters.empty()) it = keys.erase(it);
+            else ++it;
+        }
+        deliver_all(out);
+    }
+
+    void fail_key_waiters(int code, const char* message) {
+        Delivery out;
+        for (auto& [key, e] : keys) {
+            for (auto& w : e.waiters) out.emplace_back(std::move(w.cb), make_error(code, message));
+            e.waiters.clear();
+        }
+        deliver_all(out);
+    }
+
+    std::vector<IdempotencyEntry> key_snapshot() const {
+        std::vector<IdempotencyEntry> v;
+        const auto now = now_ns();
+        for (const auto& [key, e] : keys)
+            v.push_back({key, key_state_name(e.state), e.order_id, (now - e.created_ns) / 1'000'000, e.waiters.size()});
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.age_ms > b.age_ms; });
+        return v;
+    }
+
     void retry_later(Request req) {
         ++req.attempts;
         const auto delay = std::chrono::milliseconds(100 << (req.attempts - 1));
@@ -696,6 +1029,7 @@ struct ClientImpl {
             complete(r, make_error(errc::timeout, order ? "timed out waiting for response; order state unknown"
                                                         : "request timed out"));
         }
+        sweep_keys(now);
         // Deribit sends heartbeats every heartbeat_seconds; silence means a dead link.
         if (ws_open && now - last_rx_ns > 3 * ms_to_ns(1000LL * opts.heartbeat_seconds)) {
             LOG_WARN("no data from Deribit for {} s, reconnecting", (now - last_rx_ns) / 1'000'000'000);
@@ -741,6 +1075,7 @@ struct ClientImpl {
                 set_state(ConnectionState::Connected);
                 resubscribe(true);
                 flush_waiting();
+                schedule_key_checks();  // keyed orders whose outcome was lost with the old session
             }
             refresh_timer.expires_after(std::chrono::seconds(std::max<std::int64_t>(30, expires_in * 8 / 10)));
             refresh_timer.async_wait([this](beast::error_code ec) {
@@ -899,28 +1234,46 @@ std::future<RpcResult> Client::call(std::string method, boost::json::object para
     return future;
 }
 
-namespace {
-json::object order_params(const OrderRequest& o) {
-    json::object p;
-    p["instrument_name"] = o.instrument;
-    p["amount"] = o.amount;
-    p["type"] = o.type;
-    if (o.price) p["price"] = *o.price;
-    if (!o.label.empty()) p["label"] = o.label;
-    if (o.post_only) p["post_only"] = true;
-    if (o.reduce_only) p["reduce_only"] = true;
-    if (!o.time_in_force.empty()) p["time_in_force"] = o.time_in_force;
-    return p;
-}
-const char* order_method(OrderSide side) { return side == OrderSide::Buy ? "private/buy" : "private/sell"; }
-}  // namespace
-
 void Client::place_order(const OrderRequest& order, RpcCallback cb, std::int64_t origin_ns) {
-    call(order_method(order.side), order_params(order), std::move(cb), origin_ns);
+    if (order.idempotency_key.empty()) return call(order_method(order.side), order_params(order), std::move(cb), origin_ns);
+    if (auto err = idempotency_key_error(order)) {
+        if (cb) cb(make_error(errc::invalid_request, std::move(*err)));
+        return;
+    }
+    auto& m = *impl_;
+    if (m.stopped_public.load(std::memory_order_acquire)) {
+        if (cb) cb(make_error(errc::shutting_down, "client is stopped"));
+        return;
+    }
+    asio::dispatch(m.io.get_executor(), [&m, order, cb = std::move(cb), origin_ns]() mutable {
+        m.place_keyed(order, std::move(cb), origin_ns);
+    });
 }
 
 std::future<RpcResult> Client::place_order(const OrderRequest& order) {
-    return call(order_method(order.side), order_params(order));
+    auto promise = std::make_shared<std::promise<RpcResult>>();
+    auto future = promise->get_future();
+    place_order(order, [promise](RpcResult r) { promise->set_value(std::move(r)); });
+    return future;
+}
+
+std::string Client::make_idempotency_key(std::string_view prefix) {
+    // Random per process, so keys from a restarted engine never collide with earlier ones.
+    static const std::string session = [] {
+        std::random_device rd;
+        const std::uint64_t v = (std::uint64_t{rd()} << 32) ^ rd() ^ static_cast<std::uint64_t>(wall_ms());
+        return std::format("{:012x}", v & 0xffff'ffff'ffffULL);
+    }();
+    static std::atomic<std::uint64_t> counter{0};
+    return std::format("{}-{}-{}", prefix.substr(0, 32), session, counter.fetch_add(1) + 1);
+}
+
+std::future<std::vector<IdempotencyEntry>> Client::idempotency_entries() {
+    auto promise = std::make_shared<std::promise<std::vector<IdempotencyEntry>>>();
+    auto future = promise->get_future();
+    auto& m = *impl_;
+    if (!post([&m, promise] { promise->set_value(m.key_snapshot()); })) promise->set_value({});
+    return future;
 }
 
 void Client::cancel(const std::string& order_id, RpcCallback cb, std::int64_t origin_ns) {

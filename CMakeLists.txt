@@ -79,6 +79,7 @@ add_executable(unit_tests
   tests/test_md_server.cpp
   tests/test_client.cpp
   tests/test_strategy.cpp
+  tests/test_idempotency.cpp
 )
 target_link_libraries(unit_tests PRIVATE engine_core)
 add_test(NAME unit_tests COMMAND unit_tests)
