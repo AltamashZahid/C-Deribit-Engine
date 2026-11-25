@@ -38,7 +38,8 @@ the Q&A at the end to test yourself.
 5. **Order book update** ([order_book.cpp](src/deribit/order_book.cpp)). Each level change is a binary search
    plus insert/erase in a flat sorted vector: 39 ns. See §4 for why this beats `std::map`.
 6. **Book handler** ([cli.cpp](src/app/cli.cpp), `App::on_book`). Still on the I/O thread:
-   - first, an optional strategy hook (the `bench loop` order fires here);
+   - first, the strategy hooks: the active `Strategy::on_book` (see §4, Strategies) and the `bench loop`
+     order both fire here, before any fan-out work;
    - then, if anyone is subscribed, `build_book_message` serialises the top 10 levels **once**
      with `std::to_chars` (1.4 µs) into a `shared_ptr<const std::string>`;
    - `MarketDataServer::publish` copies the subscriber list under a mutex and posts the shared pointer to each
@@ -200,6 +201,81 @@ CryptoAPI and adds each certificate to OpenSSL's `X509_STORE` ([tls_roots.cpp](s
 It sets SNI and verifies the host name (`ssl::host_name_verification`). Skipping verification would make
 the API keys interceptable.
 
+### Strategies: a plug-in on the I/O thread
+
+[strategy.hpp](src/strategy/strategy.hpp) defines an abstract `Strategy` with `on_book`, `on_order_update`,
+`on_trade` and `on_timer`, plus `on_start` / `on_stop`. A `StrategyContext` gives it `place_order`, `cancel`,
+`edit` and `cancel_by_label`. [strategy_runner.cpp](src/strategy/strategy_runner.cpp) owns the active one.
+
+- **Where it's called.** `App::on_book` calls the strategy *before* serialising the book for local clients, so
+  a book update reaches the strategy first. `user.orders.*` / `user.trades.*` notifications are split into
+  single order and trade objects and routed to `on_order_update` / `on_trade`. A fixed-rate client timer drives
+  `on_timer`.
+- **Threading contract.** Every callback runs on the Deribit I/O thread: the thread that parsed the frame.
+  No locks, no thread hop. Because the context calls `Client` with `asio::dispatch` from that thread, an order
+  is serialised and written inline. Callbacks must not block, since that delays every later frame.
+- **Tick-to-send.** Orders are stamped with the triggering frame's receive time (`event_ns`, passed as
+  `recv_ns` to `place_order`), so strategy orders appear in the same tick-to-send histogram as `bench loop`.
+  `event_ns` is saved and restored around nested calls, because a callback can trigger another event inline.
+- **Lifecycle.** `enable`, `disable` and `status` are posted to the I/O thread and return futures, so the CLI
+  thread never touches strategy state. `on_stop` runs exactly once for each `on_start`.
+- **Late responses.** Each enable creates a liveness token (`shared_ptr<bool>`). Every callback the strategy
+  passes to the client is wrapped to check it, so a response arriving after the strategy was disabled is
+  dropped instead of calling into a destroyed object. A strategy stopped *during* one of its own callbacks
+  is parked in a `retired_` list and destroyed only once the call stack has unwound.
+- **Failure.** A callback that throws is logged and the strategy is disabled (with `on_stop`). One buggy
+  strategy can't take down the feed.
+- **Example.** `toplog` ([top_of_book_logger.cpp](src/strategy/top_of_book_logger.cpp)) logs best bid/ask
+  changes and the account's order and trade updates. With `probe`, it rests one post-only order 1% under the
+  bid (label `de-strategy`) and cancels it by label in `on_stop`.
+- CLI: `strategy list`, `strategy on toplog BTC-PERPETUAL [probe]`, `strategy status`, `strategy off`.
+
+### Idempotent orders: placing each order at most once
+
+The problem: a connection drops right after an order is sent. Did the exchange get it? Resending might double
+the position; not resending might miss the trade. Deribit has **no server-side idempotency key**, so the
+client builds one ([client.cpp](src/deribit/client.cpp), `place_keyed` and friends) from three primitives:
+
+| Primitive | Role |
+|---|---|
+| `label` | the idempotency key is sent as the order's label (max 64 printable chars) |
+| `valid_until` | every keyed order carries an exchange-time deadline; after it, the matching engine will never execute that request |
+| `private/get_order_state_by_label` | afterwards, shows whether an order with that label exists (orders closed in the last 30 min) |
+
+Each key has a state:
+
+```
+            send                     ack                       
+ (new) ───────────► InFlight ─────────────► Placed   (resubmit → replay the stored order, send nothing)
+                       │  reject                                  
+                       ├──────────► (key freed; a resubmit sends again)
+                       │  timeout / disconnect
+                       ▼
+                    Unknown ──(valid_until + margin passed)──► Checking ──label lookup──┐
+                                                                  found → Placed (replayed)
+                                                              not found → provably never executed → send again
+                    (still unknown after the 25-min lookup window) → Unverifiable
+```
+
+- **Why wait for `valid_until`?** Before it, "not found" proves nothing: the order might still be sitting in a
+  network buffer and arrive later. After `valid_until` the exchange can no longer execute it, so a lookup that
+  finds nothing is a real "never happened". `valid_until` defaults to the request timeout (5 s); the engine then
+  waits a further 1 s clock margin.
+- **Whose clock?** `valid_until` is in exchange time. The engine estimates the offset from each response's
+  `usOut` (when Deribit sent the reply). Network delay makes the estimate run *late*, which only makes the
+  engine wait a bit longer: the safe direction.
+- **Resubmit semantics.** Placed → the original result is returned with `replayed = true`. In flight →
+  the caller waits for the same outcome (concurrent duplicates share one send). Unknown → the caller waits for
+  the check. A key reused for a *different* order (other instrument, side, amount or price) is refused.
+- **After a reconnect** the engine checks unknown keys by itself, so the state settles without a resubmit.
+- **Re-entrancy.** A callback may resubmit inline. Callbacks are collected first and run only after the key map
+  is no longer being modified, so that can't invalidate an iterator or entry.
+- **Limits.** Keys live in memory for 24 h (lost on restart). The label lookup only sees orders closed in the
+  last 30 minutes (the engine uses 25 as its safe limit), so an outcome still unknown after that is reported as
+  `unverifiable` instead of guessed.
+- CLI: `buy BTC-PERPETUAL 10 60000 post_only key=my-order-1` (or `key=auto`), `keys` to list them, and `stats`
+  shows replay and lookup counters.
+
 ## 5. How the numbers were measured (and what they don't mean)
 
 - **Offline numbers** (`engine_bench`) are pure CPU work: two passes per benchmark, untimed for ns/op and
@@ -230,12 +306,26 @@ WebSocket. Each test scripts the server's replies:
 | heartbeat `test_request` | client replies with `public/test` |
 | stop while reconnecting | queued requests fail with `shutting_down`; stop is prompt |
 
+The fake server now lives in [fake_deribit.hpp](tests/fake_deribit.hpp) so other suites reuse it:
+
+- **[test_strategy.cpp](tests/test_strategy.cpp)** (11 tests): `on_book` runs on the I/O thread; strategy
+  orders show up in tick-to-send; `user.orders` / `user.trades` routing; the timer; a throwing strategy is
+  disabled; a late response after disable is dropped; the `toplog` probe order and its cancel on stop.
+- **[test_idempotency.cpp](tests/test_idempotency.cpp)** (9 tests): the fake gets a tiny matching engine that
+  records accepted orders by label and honours `valid_until`, so "how many times was this placed?" can be
+  counted. Covered: resubmit after placement, concurrent duplicates, rejection frees the key, key reused for a
+  different order, invalid keys, an ack lost to a disconnect (found, not resent), an order lost before reaching
+  the exchange (resent only after `valid_until`), a timeout, and unique generated keys.
+
+`./build/unit_tests` runs all 56 tests in about 6 s; CI runs them under GCC, Clang ASan+UBSan and Clang TSan.
+
 ## 7. Interview questions to practise
 
 1. **Why not `std::map` for the book?** Pointer chasing and allocation per level; see §4. Flat vector, best at back.
 2. **What happens if you miss a book update?** `prev_change_id` mismatch → invalidate → resubscribe → fresh snapshot.
-3. **Your connection drops right after sending an order. What do you do?** Don't resend. Report "unknown",
-   then reconcile via open orders or the label. Resending could double the position.
+3. **Your connection drops right after sending an order. What do you do?** Never blindly resend: that could
+   double the position. Report "unknown". With an idempotency key, resubmitting is safe: the engine waits until
+   `valid_until` has passed, looks up the label, and replays the order if found or sends it if provably not.
 4. **Why one I/O thread?** One socket is serial anyway. Single-writer means no locks or races on the hot path.
 5. **`post` vs `dispatch`?** `dispatch` runs inline if you're already on that executor. The strategy-to-order
    path costs no extra queue hop.
@@ -283,11 +373,25 @@ WebSocket. Each test scripts the server's replies:
     - Model check against `std::map`.
     - Sequence-gap tests.
     - Crossed-book detection at runtime.
+20. **Deribit has no idempotency key. How do you guarantee an order isn't placed twice?** Key as `label`,
+    `valid_until` on every keyed order, and `get_order_state_by_label`. "Not found" is only trusted after
+    `valid_until` (+1 s margin), because only then can the order no longer execute.
+21. **Why not just look up the label straight after a timeout?** The order may still be in flight. A lookup
+    that misses it, followed by a resend, is exactly the duplicate you're trying to prevent.
+22. **What are the limits?** Keys are in memory (lost on restart), and the lookup sees only the last 30 minutes
+    of closed orders, so an outcome unknown for longer is reported `unverifiable`. A persistent key journal fixes
+    the first.
+23. **Why run strategies on the I/O thread?** The book was just updated there; calling the strategy inline and
+    sending via `dispatch` means no queue hop and no locks between tick and order (38 µs tick-to-send). The cost
+    is that a slow strategy delays the feed, hence the "never block" contract.
+24. **What stops a response from calling a strategy that was already disabled?** A per-enable liveness token
+    checked by every wrapped callback, plus a retired list so a strategy stopped mid-callback isn't destroyed
+    while its frame is still on the stack.
 
 ## 8. Ideas for next steps
 
 - Integer tick prices; a specialised zero-copy parser for `book.*` frames
-- Subscribe to `user.orders.*` / `user.trades.*` to track order state from the stream instead of polling
-- Persist an order journal (label, state) for reconciliation after a crash
+- Persist idempotency keys and an order journal so at-most-once survives a restart
 - Busy-polling mode for the I/O thread; CPU pinning
-- A simple strategy (e.g. a market maker quoting around mid) built on the `bench loop` hook
+- A real strategy (e.g. a market maker quoting around mid) on the `Strategy` interface, with position limits
+  and a kill switch
