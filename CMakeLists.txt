@@ -31,6 +31,8 @@ add_library(engine_core STATIC
   src/server/md_server.cpp
   src/strategy/strategy_runner.cpp
   src/strategy/top_of_book_logger.cpp
+  src/risk/risk_monitor.cpp
+  src/risk/notifier.cpp
 )
 target_include_directories(engine_core PUBLIC src)
 target_link_libraries(engine_core PUBLIC Boost::json OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
@@ -80,6 +82,7 @@ add_executable(unit_tests
   tests/test_client.cpp
   tests/test_strategy.cpp
   tests/test_idempotency.cpp
+  tests/test_risk.cpp
 )
 target_link_libraries(unit_tests PRIVATE engine_core)
 add_test(NAME unit_tests COMMAND unit_tests)

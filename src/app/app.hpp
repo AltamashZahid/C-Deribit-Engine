@@ -15,6 +15,8 @@
 #include "common/latency_histogram.hpp"
 #include "deribit/client.hpp"
 #include "deribit/order_book.hpp"
+#include "risk/notifier.hpp"
+#include "risk/risk_monitor.hpp"
 #include "server/md_server.hpp"
 #include "strategy/strategy_runner.hpp"
 
@@ -40,6 +42,12 @@ struct LoopBench {
 struct App {
     Config cfg;
     std::size_t depth = 10;
+    // Risk alerts. Declared before `client` so they outlive it: the client's I/O thread
+    // feeds the monitor, and the monitor hands alerts to the notifier's thread.
+    std::unique_ptr<risk::Notifier> notifier;
+    std::unique_ptr<risk::RiskMonitor> risk;   // null when RISK_ENABLED=false
+    std::vector<std::string> risk_currencies;  // watched only with credentials
+    bool risk_watching = false;
     std::unique_ptr<deribit::Client> client;  // null in --synthetic mode
     // Pluggable strategy host, created with the client (so also null in --synthetic mode).
     // Declared after `client`: it must be destroyed first.

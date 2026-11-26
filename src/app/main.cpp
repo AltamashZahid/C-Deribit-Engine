@@ -1,8 +1,10 @@
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -71,6 +73,22 @@ Args parse_args(int argc, char** argv) {
     return a;
 }
 
+// "BTC, eth,USDC" -> {"BTC","ETH","USDC"}
+std::vector<std::string> split_currencies(const std::string& list) {
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&] {
+        if (!cur.empty()) out.push_back(cur);
+        cur.clear();
+    };
+    for (char ch : list) {
+        if (ch == ',' || ch == ' ' || ch == '\t') flush();
+        else cur += static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    flush();
+    return out;
+}
+
 // Generates a random-walk book for "SYN-PERP" and publishes it through the same path as
 // real Deribit data. Used to measure server fan-out without network noise.
 void run_synthetic(App& app, double rate, const std::atomic<bool>& stop) {
@@ -132,6 +150,29 @@ int main(int argc, char** argv) {
     Logger::instance().start(cfg.log_file, cfg.log_level, cfg.console_log_level);
     LOG_INFO("deribit_engine starting");
 
+    // Risk alerts: the monitor turns account data into alerts, the notifier delivers them to
+    // the terminal, the log, local market-data clients and ALERT_COMMAND on its own thread.
+    app.notifier = std::make_unique<risk::Notifier>();
+    app.notifier->add_sink("terminal", risk::console_sink());
+    app.notifier->add_sink("log", risk::log_sink());
+    app.notifier->add_sink("ws-clients", [&app](const risk::Alert& a) {
+        if (app.server) app.server->broadcast(std::make_shared<const std::string>(risk::to_json(a)));
+    });
+    if (!cfg.alert_command.empty()) app.notifier->add_sink("command", risk::command_sink(cfg.alert_command));
+    app.notifier->start();
+    if (cfg.risk_enabled) {
+        risk::RiskLimits limits;
+        limits.margin_warn = cfg.risk_margin_warn;
+        limits.margin_critical = cfg.risk_margin_critical;
+        limits.drawdown_warn = cfg.risk_drawdown_warn;
+        limits.drawdown_critical = cfg.risk_drawdown_critical;
+        limits.liquidation_warn = cfg.risk_liquidation_warn;
+        limits.liquidation_critical = cfg.risk_liquidation_critical;
+        limits.repeat_ms = static_cast<std::int64_t>(cfg.risk_repeat_seconds) * 1000;
+        app.risk = std::make_unique<risk::RiskMonitor>(limits, [&app](const risk::Alert& a) { app.notifier->push(a); });
+        app.risk_currencies = split_currencies(cfg.risk_currencies);
+    }
+
     const bool synthetic = args.synthetic_rate >= 0;
     if (!synthetic) {
         deribit::ClientOptions o;
@@ -153,8 +194,13 @@ int main(int argc, char** argv) {
         app.client->set_book_handler([&app](const OrderBook& b, std::int64_t recv_ns) { app.on_book(b, recv_ns); });
         app.client->set_notification_handler([&app](std::string_view ch, const boost::json::value& data,
                                                     std::int64_t recv_ns) { app.on_notification(ch, data, recv_ns); });
-        app.client->set_timer_handler([&app](std::int64_t now) { app.strategies->on_timer(now); },
-                                      std::chrono::milliseconds(100));
+        app.risk_watching = app.risk && cfg.has_credentials() && !app.risk_currencies.empty();
+        app.client->set_timer_handler(
+            [&app](std::int64_t now) {
+                app.strategies->on_timer(now);
+                if (app.risk_watching) app.risk->poll(*app.client, app.risk_currencies, app.cfg.risk_poll_ms, now);
+            },
+            std::chrono::milliseconds(100));
         app.client->set_state_handler([](deribit::ConnectionState s, bool authed) {
             LOG_INFO("deribit state: {}{}", deribit::to_string(s), authed ? " (authenticated)" : "");
         });
@@ -196,6 +242,12 @@ int main(int argc, char** argv) {
             app.cli_subs.insert(inst);
         }
         for (const auto& inst : args.subscribe) app.acquire_book(inst);
+        if (app.risk_watching)
+            for (const auto& ch : risk::RiskMonitor::channels(app.risk_currencies)) app.client->subscribe(ch);
+        if (app.risk_watching)
+            std::printf("risk alerts: watching %s (margin, drawdown, liquidation distance)\n", cfg.risk_currencies.c_str());
+        else if (app.risk)
+            std::puts("risk alerts: idle (account data needs DERIBIT_CLIENT_ID / DERIBIT_CLIENT_SECRET)");
     }
 
     if (args.cli) {
@@ -216,6 +268,7 @@ int main(int argc, char** argv) {
     app.stop_strategy();  // on_stop runs while the connection is still up (e.g. to cancel orders)
     app.server->stop();
     if (app.client) app.client->stop();
+    app.notifier->stop();  // delivers alerts still queued
     LOG_INFO("deribit_engine stopped");
     Logger::instance().stop();
     return 0;

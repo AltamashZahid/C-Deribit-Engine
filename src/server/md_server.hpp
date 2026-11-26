@@ -69,6 +69,9 @@ public:
     // Thread-safe. `source_ns` is when the underlying data arrived (steady clock); the time
     // from then until the message is written to each client socket goes into fanout_latency().
     void publish(const std::string& instrument, std::shared_ptr<const std::string> payload, std::int64_t source_ns);
+    // Thread-safe. Sends `payload` to every connected client, subscribed or not, and never
+    // conflates it away (used for {"type":"alert"} risk notifications).
+    void broadcast(std::shared_ptr<const std::string> payload);
 
     std::size_t subscriber_count(const std::string& instrument) const;
     LatencyHistogram& fanout_latency() noexcept;

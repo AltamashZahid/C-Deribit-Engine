@@ -43,6 +43,19 @@ struct Config {
     double rpc_rate_per_sec = 20;    // everything else
     double rpc_burst = 50;
 
+    // Risk alerts (need credentials). Fractions: 0.5 = 50%.
+    bool risk_enabled = true;
+    std::string risk_currencies = "BTC,ETH,USDC,USDT";  // portfolios and positions to watch
+    int risk_poll_ms = 5000;                            // positions poll (liquidation distance)
+    double risk_margin_warn = 0.50;                     // maintenance margin / equity
+    double risk_margin_critical = 0.80;
+    double risk_drawdown_warn = 0.05;                   // equity below the session peak
+    double risk_drawdown_critical = 0.10;
+    double risk_liquidation_warn = 0.10;                // mark price distance to liquidation price
+    double risk_liquidation_critical = 0.05;
+    int risk_repeat_seconds = 300;                      // remind while still in breach (0 = never)
+    std::string alert_command;                          // optional: run per alert, alert JSON on stdin
+
     bool has_credentials() const { return !client_id.empty() && !client_secret.empty(); }
 
     // Reads `env_path` if it exists, then lets real environment variables override it.

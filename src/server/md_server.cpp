@@ -113,6 +113,8 @@ private:
         ws_.read_message_max(4096);
         ws_.async_accept([self = shared_from_this()](beast::error_code ec) {
             if (ec) return self->close("handshake failed: " + ec.message());
+            self->open_ = true;  // broadcasts may have queued up during the handshake
+            if (!self->queue_.empty() && !self->writing_) self->do_write();
             self->do_read();
         });
     }
@@ -184,7 +186,7 @@ private:
             return close("slow consumer");
         }
         queue_.push_back(std::move(msg));
-        if (!writing_) do_write();
+        if (!writing_ && open_) do_write();
     }
 
     void do_write() {
@@ -230,6 +232,7 @@ private:
     std::unordered_set<std::string> subs_;
     bool writing_ = false;
     bool closed_ = false;
+    bool open_ = false;  // WebSocket handshake done; nothing may be written before it
 };
 
 void ServerImpl::do_accept() {
@@ -360,6 +363,17 @@ void MarketDataServer::publish(const std::string& instrument, std::shared_ptr<co
     m.stats.publishes.fetch_add(1, std::memory_order_relaxed);
     for (auto& s : targets) s->deliver(topic, payload, source_ns);
     targets.clear();
+}
+
+void MarketDataServer::broadcast(std::shared_ptr<const std::string> payload) {
+    auto& m = *impl_;
+    std::vector<std::shared_ptr<detail::Session>> targets;
+    {
+        std::lock_guard lock(m.mu);
+        targets.assign(m.sessions.begin(), m.sessions.end());
+    }
+    // A null topic makes it a control message: queued in order, never replaced.
+    for (auto& s : targets) s->deliver(nullptr, payload, 0);
 }
 
 std::size_t MarketDataServer::subscriber_count(const std::string& instrument) const {

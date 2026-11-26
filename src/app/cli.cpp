@@ -80,6 +80,7 @@ void App::on_book(const OrderBook& book, std::int64_t recv_ns) {
 
 void App::on_notification(std::string_view channel, const json::value& data, std::int64_t recv_ns) {
     if (strategies) strategies->on_notification(channel, data, recv_ns);
+    if (risk) risk->on_notification(channel, data, recv_ns);
 }
 
 // Disables the running strategy (on_stop runs on the I/O thread) and drops the
@@ -133,6 +134,12 @@ void App::print_stats() {
     if (strategies)
         std::printf("strategy: active=%s errors=%llu\n", strategies->active() ? "yes" : "no",
                     static_cast<unsigned long long>(strategies->errors()));
+    if (risk && notifier)
+        std::printf("risk: worst=%s alerts=%llu delivered=%llu dropped=%llu\n",
+                    std::string(risk::to_string(risk->worst())).c_str(),
+                    static_cast<unsigned long long>(risk->alerts_sent()),
+                    static_cast<unsigned long long>(notifier->delivered()),
+                    static_cast<unsigned long long>(notifier->dropped()));
     std::printf("logger: written=%llu dropped=%llu\n", static_cast<unsigned long long>(Logger::instance().written()),
                 static_cast<unsigned long long>(Logger::instance().dropped()));
 }
@@ -255,6 +262,10 @@ constexpr const char* kHelp = R"(commands:
                                            post-only buy 1% under the bid (cancelled on 'strategy off')
   strategy off                             disable the running strategy
   strategy status                          what is running and its counters
+  risk                                     risk alerts: limits, watched values, where alerts go
+  risk test                                send a test alert through every channel
+  risk set <limit> <value>                 change a limit, e.g. risk set margin_warn 0.4 (names: see 'risk')
+  risk reset                               forget the session peak equity (e.g. after a withdrawal)
   stats                                    latency histograms and counters
   reset                                    clear latency histograms
   log <debug|info|warn|error>              change log level
@@ -423,6 +434,63 @@ void strategy_command(App& app, const std::vector<std::string>& w) {
     }
 }
 
+// ---- risk alerts ---------------------------------------------------------------------------
+
+void risk_command(App& app, const std::vector<std::string>& w) {
+    if (!app.risk) return (void)std::puts("risk alerts are off (RISK_ENABLED=false)");
+    const std::string sub = w.size() >= 2 ? w[1] : "status";
+    auto pct = [](double f) { return std::format("{:.1f}%", f * 100); };
+    if (sub == "status") {
+        const auto l = app.risk->limits();
+        std::printf("watching: %s\n", app.risk_watching ? app.cfg.risk_currencies.c_str() : "nothing (needs API credentials)");
+        std::printf("limits:   margin_warn=%s margin_critical=%s  drawdown_warn=%s drawdown_critical=%s\n"
+                    "          liquidation_warn=%s liquidation_critical=%s  repeat=%llds\n",
+                    pct(l.margin_warn).c_str(), pct(l.margin_critical).c_str(), pct(l.drawdown_warn).c_str(),
+                    pct(l.drawdown_critical).c_str(), pct(l.liquidation_warn).c_str(), pct(l.liquidation_critical).c_str(),
+                    static_cast<long long>(l.repeat_ms / 1000));
+        std::string sinks;
+        for (const auto& n : app.notifier->sink_names()) sinks += (sinks.empty() ? "" : ", ") + n;
+        std::printf("alerts go to: %s\n", sinks.c_str());
+        const auto rules = app.risk->status(now_ns());
+        if (rules.empty()) std::puts("no account data yet");
+        for (const auto& r : rules)
+            std::printf("  %-12s %-22s %-9s %8s   (%llds ago)\n", r.rule.c_str(), r.subject.c_str(),
+                        std::string(risk::to_string(r.level)).c_str(), pct(r.value).c_str(),
+                        static_cast<long long>(r.age_ms / 1000));
+    } else if (sub == "test") {
+        app.risk->send_test_alert(now_ns());
+        std::puts("test alert sent");
+    } else if (sub == "reset") {
+        app.risk->reset_peaks();
+        std::puts("session peak equity cleared");
+    } else if (sub == "set" && w.size() == 4) {
+        auto l = app.risk->limits();
+        double v = 0;
+        try {
+            v = std::stod(w[3]);
+        } catch (const std::exception&) {
+            return (void)std::puts("value must be a number (fractions: 0.5 = 50%; repeat in seconds)");
+        }
+        const auto& k = w[2];
+        if (k == "margin_warn") l.margin_warn = v;
+        else if (k == "margin_critical") l.margin_critical = v;
+        else if (k == "drawdown_warn") l.drawdown_warn = v;
+        else if (k == "drawdown_critical") l.drawdown_critical = v;
+        else if (k == "liquidation_warn") l.liquidation_warn = v;
+        else if (k == "liquidation_critical") l.liquidation_critical = v;
+        else if (k == "repeat") l.repeat_ms = static_cast<std::int64_t>(v * 1000);
+        else return (void)std::printf("unknown limit %s\n", k.c_str());
+        if (!(l.margin_warn > 0 && l.margin_warn < l.margin_critical) ||
+            !(l.drawdown_warn > 0 && l.drawdown_warn < l.drawdown_critical && l.drawdown_critical <= 1) ||
+            !(l.liquidation_critical > 0 && l.liquidation_critical < l.liquidation_warn) || l.repeat_ms < 0)
+            return (void)std::puts("rejected: need warn < critical (liquidation: critical < warn, smaller = closer)");
+        app.risk->set_limits(l);
+        std::puts("ok (applies from the next account update)");
+    } else {
+        std::puts("usage: risk [status] | test | reset | set <limit> <value>");
+    }
+}
+
 // ---- command dispatch -------------------------------------------------------------------
 
 bool needs_client(App& app) {
@@ -457,6 +525,8 @@ void handle(App& app, const std::vector<std::string>& w, const std::string& line
         } else {
             std::puts("unknown level");
         }
+    } else if (cmd == "risk") {
+        risk_command(app, w);
     } else if (!needs_client(app)) {
         return;
     } else if (cmd == "keys") {

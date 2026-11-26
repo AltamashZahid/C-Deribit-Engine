@@ -276,6 +276,47 @@ Each key has a state:
 - CLI: `buy BTC-PERPETUAL 10 60000 post_only key=my-order-1` (or `key=auto`), `keys` to list them, and `stats`
   shows replay and lookup counters.
 
+### Risk alerts: telling the user before a loss gets big
+
+[risk_monitor.cpp](src/risk/risk_monitor.cpp) watches the account and [notifier.cpp](src/risk/notifier.cpp)
+delivers the alerts. Three rules, each with a warning and a critical threshold:
+
+| Rule | Measured as | Warning / critical | Why it matters |
+|---|---|---|---|
+| margin | maintenance margin / equity, per currency | 50% / 80% | Deribit liquidates at 100% |
+| drawdown | equity below this session's peak | 5% / 10% | losses already taken |
+| liquidation | \|mark − estimated liquidation price\| / mark, per position | 10% / 5% (smaller is worse) | how far the market can move before the position is closed out |
+
+- **Inputs.** `user.portfolio.<ccy>` notifications carry equity and margin in real time. Liquidation prices
+  move with the mark price and produce no notification, so `private/get_positions` is polled every 5 s from
+  the client's timer on the I/O thread. A position that disappears from the poll (or has size 0) is closed,
+  which clears its alert.
+- **Alerts only on change.** An alert fires when a rule *changes* level (ok → warning → critical, or back).
+  **Hysteresis:** to step down, the value must be 10% (relative) back inside the threshold, so margin hovering
+  at 50.1% / 49.9% doesn't produce an alert per update. A breach that persists is repeated every 5 minutes
+  (marked `repeat`), because one missed message shouldn't mean the user never hears about it.
+- **Edge cases.** Equity ≤ 0 with margin in use counts as critical, never "0% usage". Empty wallets are ignored.
+  A withdrawal looks like a drawdown, so `risk reset` forgets the session peak.
+- **Delivery off the hot path.** The monitor runs on whichever thread delivered the data (the I/O thread) and
+  only pushes the alert into the `Notifier`'s queue. The notifier's own thread runs the sinks in order:
+  - terminal: a highlighted `!!! RISK CRITICAL` block on stderr with the bell;
+  - log file: one line;
+  - local WebSocket clients: `{"type":"alert",...}` via `MarketDataServer::broadcast`. It reaches every
+    session, subscribed or not, and is queued as a control message, so it is never conflated away like a book
+    snapshot;
+  - `ALERT_COMMAND` (optional): runs a shell command with the alert JSON on **stdin**. The alert text never
+    goes into the command line, so a message can't inject shell syntax. The JSON has a `text` field, so it can
+    go straight to a Slack webhook with `curl -d @-`.
+
+  A sink that throws is logged and skipped. A full queue drops and counts rather than blocking the I/O thread.
+- **One fix it needed.** Broadcasting reaches sessions that are still in the WebSocket handshake. Writing
+  before the handshake finishes is invalid, so a session now queues messages until it is open and flushes
+  them right after the accept completes.
+- CLI: `risk` (limits, current values, where alerts go), `risk test` (a test alert through every channel),
+  `risk set <limit> <value>`, `risk reset`. Config: `RISK_*` and `ALERT_COMMAND` in `.env`.
+- **Scope.** It notifies; it doesn't trade. Automatically cancelling orders or disabling the strategy on a
+  critical alert is a deliberate next step (see §8), since a false positive that flattens positions is itself a loss.
+
 ## 5. How the numbers were measured (and what they don't mean)
 
 - **Offline numbers** (`engine_bench`) are pure CPU work: two passes per benchmark, untimed for ns/op and
@@ -317,7 +358,14 @@ The fake server now lives in [fake_deribit.hpp](tests/fake_deribit.hpp) so other
   different order, invalid keys, an ack lost to a disconnect (found, not resent), an order lost before reaching
   the exchange (resent only after `valid_until`), a timeout, and unique generated keys.
 
-`./build/unit_tests` runs all 56 tests in about 6 s; CI runs them under GCC, Clang ASan+UBSan and Clang TSan.
+- **[test_risk.cpp](tests/test_risk.cpp)** (10 tests): the rules are pure functions of their inputs and
+  take the time as a parameter, so level changes, hysteresis, reminders and closed positions are tested with
+  fixed timestamps and no sleeping. Also covered: the notifier (order, drops, a throwing sink), the command
+  sink receiving the JSON with `$(...)` in the text left as data, the server broadcast, and the monitor wired
+  to a real client against the fake server (portfolio notification → margin alert, positions poll →
+  liquidation alert, repeated polls → no repeated alerts).
+
+`./build/unit_tests` runs all 66 tests in about 6 s; CI runs them under GCC, Clang ASan+UBSan and Clang TSan.
 
 ## 7. Interview questions to practise
 
@@ -387,6 +435,20 @@ The fake server now lives in [fake_deribit.hpp](tests/fake_deribit.hpp) so other
 24. **What stops a response from calling a strategy that was already disabled?** A per-enable liveness token
     checked by every wrapped callback, plus a retired list so a strategy stopped mid-callback isn't destroyed
     while its frame is still on the stack.
+25. **How do you warn the user before a big loss?** Three measures: margin usage, drawdown from session peak,
+    and distance to liquidation per position. Each has warning and critical levels, with alerts sent to the
+    terminal, the log, WebSocket clients and an optional webhook command.
+26. **Why poll positions when there's a subscription?** Portfolio notifications cover equity and margin, but
+    the liquidation price moves with the mark price and nothing is pushed for that. A 5 s poll is a few
+    requests against a 20/s non-matching budget.
+27. **How do you avoid alert spam?** Alert on level *changes* only, hysteresis to step down, and a slow
+    reminder (5 min) while still in breach.
+28. **Why doesn't the alert code send the webhook itself?** HTTP or a child process can take seconds. The
+    monitor runs on the I/O thread, so it only enqueues; a separate notifier thread does the slow work.
+29. **Why pass the alert on stdin instead of in the command?** Putting text in a shell command is an injection
+    hole: an instrument name or message with `$(...)` would run. Stdin keeps it as data.
+30. **Why not auto-flatten on a critical alert?** Acting on a false positive (a bad mark, a stale price) can cause
+    the loss you're trying to avoid. Notify first; an opt-in kill switch with its own tests is the next step.
 
 ## 8. Ideas for next steps
 
@@ -394,4 +456,5 @@ The fake server now lives in [fake_deribit.hpp](tests/fake_deribit.hpp) so other
 - Persist idempotency keys and an order journal so at-most-once survives a restart
 - Busy-polling mode for the I/O thread; CPU pinning
 - A real strategy (e.g. a market maker quoting around mid) on the `Strategy` interface, with position limits
-  and a kill switch
+- An opt-in kill switch on critical risk alerts: disable the strategy and `cancel_all`, never auto-close positions
+- More alert rules: open-order exposure, delta for options, price moves of X% in Y seconds

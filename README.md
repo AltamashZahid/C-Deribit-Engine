@@ -56,6 +56,22 @@ WebSocket server.
 - Example: `toplog` logs best bid/ask changes plus the account's order and trade updates. It places nothing by default;
   `probe` rests one post-only order 1% under the bid and cancels it on stop.
 
+**Risk alerts**
+- A risk monitor watches the account for conditions that can turn into a large loss and tells you when they appear,
+  escalate, or clear:
+  - **margin usage:** maintenance margin / equity per currency (warning 50%, critical 80%; Deribit liquidates at 100%)
+  - **drawdown:** equity below this session's peak (warning 5%, critical 10%)
+  - **liquidation distance:** each position's mark price vs its estimated liquidation price (warning 10%, critical 5%)
+- Inputs: `user.portfolio.<currency>` notifications (equity and margin in real time) plus a `private/get_positions` poll
+  every 5 s, because liquidation prices move with the market without any notification.
+- Every alert goes to: a highlighted block in the terminal (with the bell), the log file, every client of the local
+  WebSocket server as `{"type":"alert",...}`, and optionally `ALERT_COMMAND`, which gets the alert JSON on stdin
+  (e.g. `curl ... -d @-` to a Slack webhook). Delivery runs on its own thread, so a slow webhook never delays trading.
+- Levels use hysteresis (a value must move 10% back inside a threshold to clear), so a value hovering at the line
+  doesn't flood you. A breach that persists is repeated every 5 minutes.
+- `risk test` sends a test alert through every channel, so you can check the setup without a real loss.
+  All thresholds are configurable in `.env` (`RISK_*`) and at runtime (`risk set margin_warn 0.4`).
+
 **Reliability**
 - Reconnect with exponential backoff and jitter. Re-authenticates and resubscribes automatically.
 - Requests made while disconnected are queued and sent after reconnect. Requests in flight when the link
@@ -138,6 +154,9 @@ Sanitizers: `-DDE_ENABLE_ASAN=ON` (Address + UB) or `-DDE_ENABLE_TSAN=ON`.
 > strategy on toplog BTC-PERPETUAL   # add 'probe' to also rest one passive order
 > strategy status
 > strategy off
+> risk                                # risk limits, watched values, where alerts go
+> risk test                           # send a test alert through every channel
+> risk set liquidation_warn 0.15
 > stats
 ```
 Run `help` for the full list. Run `deribit_engine --help` for flags: headless `--no-cli`, `--subscribe`,
@@ -151,6 +170,11 @@ Connect to `ws://127.0.0.1:8080` and send JSON text frames:
 {"op":"subscribe","instrument":"BTC-PERPETUAL"}     → {"type":"subscribed","instrument":"BTC-PERPETUAL"}
 {"op":"unsubscribe","instrument":"BTC-PERPETUAL"}   → {"type":"unsubscribed","instrument":"BTC-PERPETUAL"}
 {"op":"ping"}                                       → {"type":"pong","server_ns":...}
+```
+Every client also receives risk alerts, subscribed or not:
+```json
+{"type":"alert","level":"critical","previous":"warning","rule":"liquidation","subject":"BTC-PERPETUAL",
+ "value":0.042,"threshold":0.05,"repeat":false,"time_ms":1795000000000,"text":"BTC-PERPETUAL long 1000: mark 60000 is 4.2% ..."}
 ```
 Every update of a subscribed instrument then arrives as a full top-of-book snapshot:
 ```json
@@ -172,7 +196,7 @@ Every update of a subscribed instrument then arrives as a full top-of-book snaps
 
 ## Tests
 
-`./build/unit_tests` runs 56 tests in about 6 s. They cover:
+`./build/unit_tests` runs 66 tests in about 6 s. They cover:
 - **Order book:** model-checked against `std::map` over 50k random operations. Also sequence-gap, crossed-book and malformed-message handling.
 - **Deribit client:** tested against a **local fake Deribit server that speaks real TLS** with a self-signed certificate
   generated at test time. Covers auth ordering, exchange errors, rate-limit retry, request timeout, gap → resubscribe,
@@ -186,6 +210,10 @@ Every update of a subscribed instrument then arrives as a full top-of-book snaps
 - **Strategies:** against the same fake server: book callbacks on the I/O thread, orders recorded in tick-to-send,
   `user.orders` / `user.trades` routing, the timer, a throwing strategy being disabled, late responses dropped after
   disable, and the example strategy's probe order and cancel-on-stop.
+- **Risk alerts:** margin, drawdown and liquidation levels with hysteresis, reminders, closed positions clearing their
+  alert, runtime limit changes. The notifier's order, drop counting and a throwing sink, the command sink receiving the JSON
+  on stdin (with shell metacharacters in the text staying data), the server broadcast reaching unsubscribed clients, and
+  the monitor wired to a real client against the fake server (portfolio notification + positions poll).
 - **Utilities:** histogram accuracy and concurrency, a 4-producer/4-consumer MPMC exactly-once check, token bucket, and `.env` parsing.
 
 CI runs them on Linux (GCC; Clang with ASan+UBSan; Clang with TSan) and on Windows (MSYS2).
@@ -196,6 +224,7 @@ CI runs them on Linux (GCC; Clang with ASan+UBSan; Clang with TSan) and on Windo
 src/common/   logger (async, lock-free queue), latency histogram, MPMC queue, token bucket, config/.env
 src/deribit/  client (TLS WebSocket JSON-RPC), order book, book feed (snapshot/change/gap logic), TLS roots
 src/server/   market data WebSocket server, book message serialisation
+src/risk/     risk monitor (margin, drawdown, liquidation distance) and alert notifier with its sinks
 src/strategy/ Strategy interface + context, StrategyRunner (event routing, lifecycle), example toplog strategy
 src/app/      deribit_engine executable: wiring, CLI, live benchmarks
 bench/        engine_bench, md_client_bench
