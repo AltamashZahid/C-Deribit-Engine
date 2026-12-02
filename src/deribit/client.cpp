@@ -622,7 +622,14 @@ struct ClientImpl {
         LOG_DEBUG("-> {} (id {})", req.method, id);
         const std::int64_t before_write = now_ns();
         pending.emplace(id, Pending{std::move(req), before_write});
-        if (origin > 0) t2s_lat.record(before_write - origin);
+        if (origin > 0) {
+            t2s_lat.record(before_write - origin);
+            const auto bytes = static_cast<std::uint64_t>(payload.size());
+            stats.timed_sends.fetch_add(1, std::memory_order_relaxed);
+            stats.timed_send_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            if (bytes > stats.timed_send_bytes_max.load(std::memory_order_relaxed))
+                stats.timed_send_bytes_max.store(bytes, std::memory_order_relaxed);  // I/O thread is the only writer
+        }
         write(c, std::move(payload));
         // When the outbox was empty, async_write has already framed, encrypted and handed the
         // bytes to the kernel by the time it returns.

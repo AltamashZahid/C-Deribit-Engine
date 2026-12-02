@@ -94,6 +94,33 @@ The round trips are the India ↔ London network. A raw 300-byte `send()` to Der
 link (15 µs on loopback), which is most of the socket-write row. On the live feed the engine's own path runs on
 cold caches, because Testnet updates arrive ~0.6 s apart. That's why it shows 38 µs, against ~1.5 µs warm offline.
 
+### Re-run with 300 iterations (December 2026)
+
+The 30-iteration run above is too short for tail percentiles, so `bench loop BTC-PERPETUAL 300` was run again.
+Same laptop and Wi-Fi link, but the native Windows (MSYS2) toolchain was no longer installed, so this run is a GCC
+Release build under **WSL2** (Linux 6.18, a Hyper-V VM with NAT networking). A different OS and network stack
+than the row above, so the two runs are not a like-for-like comparison.
+
+| Measurement (300 iterations, all 300 completed) | p50 | p90 | p99 | max |
+|---|---:|---:|---:|---:|
+| **Tick-to-send, engine:** book frame received → order serialised | **57 µs** | 91 µs | 195 µs | 246 µs |
+| Socket write: WebSocket framing + TLS + Linux `send()` in WSL2 | 65 µs | 120 µs | 244 µs | 447 µs |
+| Tick-to-ack: book frame received → order acknowledged | 220 ms | 224 ms | 237 ms | 407 ms |
+
+**Order message size:** the `private/buy` request is **173 bytes** of JSON-RPC payload on average (max 174; it varies
+with the request id's digits). That's before WebSocket framing (8 bytes for a masked client frame of this size) and
+TLS record overhead (about 22 bytes with AES-GCM), so roughly 200 bytes on the wire. `bench loop` now prints it, from
+the client's `timed_sends` / `timed_send_bytes` counters.
+
+How to read it:
+- The p50 is 57 µs here against 38 µs on native Windows. Both runs measure the same code on cold caches, one order
+  every ~0.6 s. The difference is the platform: the VM, and a different allocator and scheduler. 30 samples are also
+  too few for the median to be stable to a few µs. The fair summary is **tens of microseconds, cold, against ~1.5 µs
+  warm offline**, with a p99 under 200 µs.
+- The socket write is faster under WSL2 (65 µs vs 141 µs) because `send()` only hands the bytes to the VM's
+  virtual NIC; the Windows host does the real Wi-Fi send outside what the engine can time.
+- Tick-to-ack is unchanged at ~220 ms: it's the India ↔ London round trip.
+
 ## Design decisions these measurements drove
 
 | Finding | Change |

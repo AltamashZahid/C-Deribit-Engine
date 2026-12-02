@@ -344,6 +344,8 @@ void bench_loop(App& app, const std::string& inst, int count) {
     app.loop.order.price = s.price;
     app.loop.order.post_only = true;
     app.loop.order.label = "de-loop";
+    const auto& cs = app.client->stats();
+    const auto sends0 = cs.timed_sends.load(), bytes0 = cs.timed_send_bytes.load();
     int done = 0;
     for (int n = 0; n < count; ++n) {
         auto promise = std::make_shared<std::promise<RpcResult>>();
@@ -374,6 +376,10 @@ void bench_loop(App& app, const std::string& inst, int count) {
     std::puts(app.client->tick_to_send_latency().summary("tick-to-send (engine)").c_str());
     std::puts(app.client->socket_write_latency().summary("socket write (OS)").c_str());
     std::puts(app.loop.tick_to_ack.summary("tick-to-ack").c_str());
+    if (const auto sends = cs.timed_sends.load() - sends0; sends > 0)
+        std::printf("order message: %llu bytes JSON payload on average (max %llu), before WebSocket framing and TLS\n",
+                    static_cast<unsigned long long>((cs.timed_send_bytes.load() - bytes0) / sends),
+                    static_cast<unsigned long long>(cs.timed_send_bytes_max.load()));
 }
 
 // ---- strategies ---------------------------------------------------------------------------

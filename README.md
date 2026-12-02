@@ -1,5 +1,8 @@
 # C++ Deribit Engine
 
+[![CI](https://github.com/AltamashZahid/C-Deribit-Engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AltamashZahid/C-Deribit-Engine/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A low-latency trading engine in C++20 for the [Deribit](https://www.deribit.com) **Testnet**. It keeps one
 TLS WebSocket session to Deribit for order management and live market data. It maintains local order books
 from the incremental feed. It re-broadcasts those books to any number of local clients through its own
@@ -106,10 +109,114 @@ median of 3 runs, [Load test run](https://github.com/AltamashZahid/C-Deribit-Eng
 **Hot path, offline** (`engine_bench`, i5-13500H laptop): order book update **39 ns**, Deribit book frame
 parse + apply **1.4 µs** p50, arena JSON parse 1.7× faster than the default allocator, async log call **228 ns**.
 
-**Live Deribit Testnet** (from India): engine tick-to-send (book update → order ready to send) **38 µs** p50.
+**Live Deribit Testnet** (from India): engine tick-to-send (book update → order ready to send) **38 µs** p50 on native
+Windows (30 iterations). A 300-iteration re-run under WSL2 gave 57 µs p50 and 195 µs p99. The order message is 173 bytes of JSON.
 Order round trip 229 ms, nearly all of it the India ↔ London network.
 
 Testnet's order books are thin, at about two `book.100ms` updates per second for BTC-PERPETUAL. Use the synthetic feed to load-test.
+
+## Design
+
+The short version of each decision is below. [GUIDE.md](GUIDE.md) explains the reasoning, with code references.
+
+| Topic | Decision | Read more |
+|---|---|---|
+| Threading | One Deribit I/O thread owns the socket, books and order state, so the hot path takes no locks | [Threading model](GUIDE.md#threading-model) |
+| Market data path | Arena JSON parse, sequence check, flat order book, strategy, then fan-out | [One market-data update end to end](GUIDE.md#2-following-one-market-data-update-end-to-end) |
+| Order path | `asio::dispatch` (inline on the I/O thread), auth/connection/rate-limit checks, never blind resends | [Following one order](GUIDE.md#3-following-one-order) |
+| Order book | Flat sorted vectors with the best price at the back, not `std::map` | [Order book](GUIDE.md#order-book-flat-sorted-vectors-best-price-at-the-back) |
+| Logging | Stack-formatted records, lock-free MPMC queue, writer thread, drop instead of block | [The asynchronous logger](GUIDE.md#the-asynchronous-logger) |
+| Measurement | Log-linear histograms; engine time and OS socket time reported separately | [Latency histogram](GUIDE.md#latency-histogram), [How the numbers were measured](GUIDE.md#5-how-the-numbers-were-measured-and-what-they-dont-mean) |
+| Rate limits | Token bucket per Deribit limit class, plus backoff on 10028 | [Rate limiting](GUIDE.md#rate-limiting-token-bucket) |
+| Recovery | Backoff with jitter, per-connection objects, heartbeats, token refresh | [Reconnect and session recovery](GUIDE.md#reconnect-and-session-recovery) |
+| Fan-out | Serialise once, share by pointer, one strand per client, latest-value conflation | [WebSocket server](GUIDE.md#websocket-server-shared-payload-strands-conflation-demand) |
+| Strategies | Callbacks on the I/O thread, liveness token for late responses | [Strategies](GUIDE.md#strategies-a-plug-in-on-the-io-thread) |
+| Idempotency | `label` + `valid_until` + label lookup give at-most-once placement | [Idempotent orders](GUIDE.md#idempotent-orders-placing-each-order-at-most-once) |
+| Risk alerts | Margin, drawdown and liquidation distance, delivered off the hot path | [Risk alerts](GUIDE.md#risk-alerts-telling-the-user-before-a-loss-gets-big) |
+| Testing | Fake Deribit server with real TLS, model-checked order book, sanitizers in CI | [Testing strategy](GUIDE.md#6-testing-strategy) |
+
+### Decision flow: from a book update to an order on the wire
+
+Everything here runs inline on the Deribit I/O thread. When the strategy decides to trade, the order is written
+before the update is fanned out to local clients.
+
+```mermaid
+flowchart TD
+    A["Book frame arrives<br/>recv_ns stamped on the I/O thread"] --> B["Parse into the frame arena"]
+    B --> C{"prev_change_id matches<br/>the book's change_id?"}
+    C -- no --> R["Invalidate the book and<br/>resubscribe for a fresh snapshot"]
+    C -- yes --> D["Apply to the flat order book"]
+    D --> E{"Book crossed?"}
+    E -- yes --> R
+    E -- no --> F{"Strategy::on_book:<br/>trade on this update?"}
+    F -- no --> P["Fan out to local clients"]
+    F -- "yes: place_order(recv_ns)" --> G{"Idempotency key already<br/>placed or in flight?"}
+    G -- yes --> H["Replay or share that outcome:<br/>nothing new is sent"]
+    G -- "no, or no key" --> I{"Shutting down?"}
+    I -- yes --> X["Fail with shutting_down"]
+    I -- no --> J{"Connected and<br/>authenticated?"}
+    J -- no --> W["Park in the waiting queue:<br/>sent after reconnect and auth"]
+    J -- yes --> K{"Token available in the<br/>rate-limit bucket?"}
+    K -- no --> T["Queue it and arm a timer<br/>for the next token"]
+    K -- yes --> S["Serialise and write<br/>tick-to-send recorded"]
+    S --> P
+```
+
+### Server fan-out
+
+One update is serialised once and shared by every subscriber. Each client has its own strand and at most one
+pending update per instrument.
+
+```mermaid
+flowchart LR
+    U["Book update applied<br/>on the I/O thread"] --> Q{"Anyone subscribed<br/>to this instrument?"}
+    Q -- no --> Z["Skip: nothing serialised"]
+    Q -- yes --> M["build_book_message once:<br/>top 10 levels via std::to_chars"]
+    M --> L["publish: copy the subscriber list<br/>under the mutex, share one<br/>shared_ptr payload"]
+    L --> S1["Session 1 strand"]
+    L --> S2["Session 2 strand"]
+    L --> SN["Session N strand"]
+    S2 --> C{"Update for this instrument<br/>still queued?"}
+    C -- yes --> CF["Replace it in place<br/>(conflation)"]
+    C -- no --> QF{"Queue at max_queue?"}
+    QF -- yes --> D["Disconnect the client<br/>that never reads"]
+    QF -- no --> WR["Append and async_write;<br/>fan-out latency recorded"]
+```
+
+### Threading
+
+Solid arrows are the paths a market-data update or an order takes; dotted arrows are logging.
+
+```mermaid
+flowchart LR
+    subgraph CLI["Main / CLI thread"]
+        cli["Commands from stdin;<br/>waits on futures"]
+    end
+    subgraph IO["Deribit I/O thread (1)"]
+        ws["TLS WebSocket, JSON-RPC,<br/>pending requests, rate limits"]
+        ob["Order books"]
+        st["Strategy callbacks"]
+        rk["Risk monitor checks"]
+    end
+    subgraph SRV["Server threads (N)"]
+        ses["Client sessions,<br/>one strand each"]
+    end
+    subgraph NOT["Notifier thread"]
+        nt["Alert sinks: terminal, log,<br/>clients, ALERT_COMMAND"]
+    end
+    subgraph LOG["Logger thread"]
+        lw["Log file and console"]
+    end
+    cli -- "asio::dispatch / post" --> ws
+    ws -- "callbacks complete futures" --> cli
+    ws --> ob --> st
+    st -- "orders written inline" --> ws
+    ob -- "publish: shared payload" --> ses
+    rk -- "alert queue" --> nt
+    nt -- "broadcast" --> ses
+    IO -. "lock-free MPMC queue" .-> lw
+    SRV -. "lock-free MPMC queue" .-> lw
+```
 
 ## Building
 
@@ -232,3 +339,7 @@ tests/        unit + integration tests (fake TLS Deribit server in fake_deribit.
 ```
 
 See [GUIDE.md](GUIDE.md) for a walkthrough of the design and the reasoning behind each decision.
+
+## License
+
+[MIT](LICENSE)

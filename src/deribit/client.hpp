@@ -123,6 +123,11 @@ struct ClientStats {
     std::atomic<std::uint64_t> throttled{0};
     std::atomic<std::uint64_t> idem_replays{0};   // resubmits answered without sending
     std::atomic<std::uint64_t> idem_lookups{0};   // get_order_state_by_label checks after an unknown outcome
+    // Requests sent with an origin timestamp (the ones in tick_to_send_latency): count and JSON
+    // payload bytes, before WebSocket framing and TLS.
+    std::atomic<std::uint64_t> timed_sends{0};
+    std::atomic<std::uint64_t> timed_send_bytes{0};
+    std::atomic<std::uint64_t> timed_send_bytes_max{0};
 };
 
 namespace detail {

@@ -217,6 +217,10 @@ TEST(strategy_sees_books_and_its_orders_carry_tick_to_send) {
     CHECK_EQ(std::string(orders[0].at("label").as_string()), std::string("strat-test"));
     // Sent from on_book with the frame's receive time as origin: measured like "bench loop".
     CHECK_EQ(rig.client.tick_to_send_latency().count(), 1u);
+    // The timed order's message size is recorded alongside its latency.
+    CHECK_EQ(rig.client.stats().timed_sends.load(), 1u);
+    CHECK(rig.client.stats().timed_send_bytes.load() > 50);
+    CHECK_EQ(rig.client.stats().timed_send_bytes_max.load(), rig.client.stats().timed_send_bytes.load());
 }
 
 TEST(strategy_receives_user_orders_and_trades) {

@@ -95,6 +95,7 @@ Most of that is the Windows loopback TCP stack and thread wake-ups, not our code
 | Deribit I/O (1) | socket, pending map, queues, order books, token buckets | `asio::dispatch`/`post` in, callbacks out |
 | Server I/O (N) | sessions; each session on its own **strand** | `publish()` (mutex for the subscriber map only) |
 | Logger writer (1) | log file | lock-free MPMC queue |
+| Alert notifier (1) | alert sinks (terminal, webhook command) | mutex + condition variable queue (alerts are rare) |
 | Main / CLI | stdin | futures |
 
 Why one I/O thread for Deribit? There's one TCP connection. Its bytes are serial anyway, and keeping all
