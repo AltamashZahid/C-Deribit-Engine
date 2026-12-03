@@ -27,4 +27,13 @@ std::string_view to_string(BookApply r) noexcept;
 // snapshot. Throws boost::system::system_error on a structurally malformed message.
 BookApply apply_book_message(OrderBook& book, const boost::json::object& data);
 
+// "book.BTC-PERPETUAL.100ms" / "trades.BTC-PERPETUAL.100ms" -> "BTC-PERPETUAL" (instrument
+// names contain no dots). Returns a view into `channel`: no allocation.
+inline std::string_view instrument_of_channel(std::string_view channel) noexcept {
+    const auto first = channel.find('.');
+    const auto last = channel.rfind('.');
+    if (first == std::string_view::npos || last <= first) return channel;
+    return channel.substr(first + 1, last - first - 1);
+}
+
 }  // namespace de::deribit
