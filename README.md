@@ -75,6 +75,19 @@ WebSocket server.
 - `risk test` sends a test alert through every channel, so you can check the setup without a real loss.
   All thresholds are configurable in `.env` (`RISK_*`) and at runtime (`risk set margin_warn 0.4`).
 
+**Tick recorder and replay**
+- `--record DIR` writes every `book.*` and `trades.*` frame (raw bytes, as received) to an append-only binary log:
+  56-byte header with sync marker, CRC-32, sequence number, instrument id, message type, exchange / steady /
+  wall timestamps. Files rotate by size (1 GiB) and UTC day; each repeats the instrument dictionary; a `.idx`
+  sidecar indexes them by second.
+- The Deribit I/O thread only copies the frame into a preallocated **lock-free SPSC byte ring**; a recorder thread
+  computes CRCs and writes. A full ring drops and counts rather than blocking, and the sequence gap shows it.
+- `--replay DIR [--speed 0|1|10]` feeds a log back through the same parser, book code and fan-out, at max speed
+  or original timing. Damaged records are detected by CRC and skipped; a truncated tail is reported.
+- `ticktool info|verify|dump` inspects logs; `verify` exits non-zero on any corrupt, truncated or missing record.
+- Measured: `record()` 112 ns p50; +0.1 µs to a warm parse + apply; +3–8 µs p50 on the live, cold path; sustained
+  500–700k records/s to disk; replay 269k–339k msg/s. Details in [BENCHMARKS.md](BENCHMARKS.md#5-tick-recorder-and-replay-december-2026).
+
 **Reliability**
 - Reconnect with exponential backoff and jitter. Re-authenticates and resubscribes automatically.
 - Requests made while disconnected are queued and sent after reconnect. Requests in flight when the link
@@ -133,6 +146,7 @@ The short version of each decision is below. [GUIDE.md](GUIDE.md) explains the r
 | Strategies | Callbacks on the I/O thread, liveness token for late responses | [Strategies](GUIDE.md#strategies-a-plug-in-on-the-io-thread) |
 | Idempotency | `label` + `valid_until` + label lookup give at-most-once placement | [Idempotent orders](GUIDE.md#idempotent-orders-placing-each-order-at-most-once) |
 | Risk alerts | Margin, drawdown and liquidation distance, delivered off the hot path | [Risk alerts](GUIDE.md#risk-alerts-telling-the-user-before-a-loss-gets-big) |
+| Tick recorder | Raw frames into a lock-free SPSC ring, CRC-checked log, replay through the live pipeline | [Tick recorder and replay](GUIDE.md#tick-recorder-and-replay) |
 | Testing | Fake Deribit server with real TLS, model-checked order book, sanitizers in CI | [Testing strategy](GUIDE.md#6-testing-strategy) |
 
 ### Decision flow: from a book update to an order on the wire
@@ -207,6 +221,9 @@ flowchart LR
     subgraph LOG["Logger thread"]
         lw["Log file and console"]
     end
+    subgraph REC["Recorder thread (with --record)"]
+        rw["CRC + tick log files"]
+    end
     cli -- "asio::dispatch / post" --> ws
     ws -- "callbacks complete futures" --> cli
     ws --> ob --> st
@@ -214,6 +231,7 @@ flowchart LR
     ob -- "publish: shared payload" --> ses
     rk -- "alert queue" --> nt
     nt -- "broadcast" --> ses
+    ws -- "raw frames: lock-free SPSC ring" --> rw
     IO -. "lock-free MPMC queue" .-> lw
     SRV -. "lock-free MPMC queue" .-> lw
 ```
@@ -264,7 +282,14 @@ Sanitizers: `-DDE_ENABLE_ASAN=ON` (Address + UB) or `-DDE_ENABLE_TSAN=ON`.
 > risk                                # risk limits, watched values, where alerts go
 > risk test                           # send a test alert through every channel
 > risk set liquidation_warn 0.15
+> recorder                            # with --record: records written/dropped, current file
 > stats
+```
+Record a session, check it, replay it:
+```sh
+./build/deribit_engine --record ticks --subscribe BTC-PERPETUAL --subscribe ETH-PERPETUAL
+./build/ticktool verify ticks
+./build/deribit_engine --replay ticks --speed 0      # max speed; --speed 1 = original timing
 ```
 Run `help` for the full list. Run `deribit_engine --help` for flags: headless `--no-cli`, `--subscribe`,
 `--synthetic RATE`, `--port`, `--depth`.
@@ -303,7 +328,7 @@ Every update of a subscribed instrument then arrives as a full top-of-book snaps
 
 ## Tests
 
-`./build/unit_tests` runs 66 tests in about 6 s. They cover:
+`./build/unit_tests` runs 75 tests. They cover:
 - **Order book:** model-checked against `std::map` over 50k random operations. Also sequence-gap, crossed-book and malformed-message handling.
 - **Deribit client:** tested against a **local fake Deribit server that speaks real TLS** with a self-signed certificate
   generated at test time. Covers auth ordering, exchange errors, rate-limit retry, request timeout, gap → resubscribe,
@@ -321,6 +346,9 @@ Every update of a subscribed instrument then arrives as a full top-of-book snaps
   alert, runtime limit changes. The notifier's order, drop counting and a throwing sink, the command sink receiving the JSON
   on stdin (with shell metacharacters in the text staying data), the server broadcast reaching unsubscribed clients, and
   the monitor wired to a real client against the fake server (portfolio notification + positions poll).
+- **Tick recorder:** CRC check value, the SPSC ring (wrap, full, 200k records across two threads), rotation,
+  corrupt and truncated records, index seek, drop accounting, and record → replay through a real client and the
+  fake server rebuilding identical books.
 - **Utilities:** histogram accuracy and concurrency, a 4-producer/4-consumer MPMC exactly-once check, token bucket, and `.env` parsing.
 
 CI runs them on Linux (GCC; Clang with ASan+UBSan; Clang with TSan) and on Windows (MSYS2).
@@ -331,10 +359,12 @@ CI runs them on Linux (GCC; Clang with ASan+UBSan; Clang with TSan) and on Windo
 src/common/   logger (async, lock-free queue), latency histogram, MPMC queue, token bucket, config/.env
 src/deribit/  client (TLS WebSocket JSON-RPC), order book, book feed (snapshot/change/gap logic), TLS roots
 src/server/   market data WebSocket server, book message serialisation
+src/recorder/ tick recorder (SPSC byte ring, log format, writer thread) and replayer
 src/risk/     risk monitor (margin, drawdown, liquidation distance) and alert notifier with its sinks
 src/strategy/ Strategy interface + context, StrategyRunner (event routing, lifecycle), example toplog strategy
 src/app/      deribit_engine executable: wiring, CLI, live benchmarks
 bench/        engine_bench, md_client_bench
+tools/        ticktool (inspect and verify tick logs)
 tests/        unit + integration tests (fake TLS Deribit server in fake_deribit.hpp)
 ```
 

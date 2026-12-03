@@ -96,6 +96,7 @@ Most of that is the Windows loopback TCP stack and thread wake-ups, not our code
 | Server I/O (N) | sessions; each session on its own **strand** | `publish()` (mutex for the subscriber map only) |
 | Logger writer (1) | log file | lock-free MPMC queue |
 | Alert notifier (1) | alert sinks (terminal, webhook command) | mutex + condition variable queue (alerts are rare) |
+| Tick recorder (1, with `--record`) | tick log files | lock-free SPSC byte ring from the Deribit I/O thread |
 | Main / CLI | stdin | futures |
 
 Why one I/O thread for Deribit? There's one TCP connection. Its bytes are serial anyway, and keeping all
@@ -318,6 +319,59 @@ delivers the alerts. Three rules, each with a warning and a critical threshold:
 - **Scope.** It notifies; it doesn't trade. Automatically cancelling orders or disabling the strategy on a
   critical alert is a deliberate next step (see §8), since a false positive that flattens positions is itself a loss.
 
+### Tick recorder and replay
+
+[recorder.cpp](src/recorder/recorder.cpp) writes every market-data frame to an append-only log;
+[replayer.cpp](src/recorder/replayer.cpp) feeds a log back through the engine. Recordings are the input for
+backtesting and for reproducing bugs: "what did the book look like at 14:03:07?" becomes a replay.
+
+**What is recorded.** The **raw JSON frame** of every `book.*` and `trades.*` notification, captured in
+`on_subscription` *before* the book is updated, plus a 56-byte header:
+
+| Field | Why |
+|---|---|
+| sync marker `TICK` | lets the reader find the next record after damage |
+| CRC-32 | over header + payload, so any flipped bit is detected |
+| payload length, instrument id, message type | snapshot / change / trade / instrument definition |
+| sequence number | +1 per record offered, *including dropped ones*, so a gap shows exactly what was lost |
+| exchange timestamp, steady-clock receive time, wall-clock time | exchange time for analysis, steady time for replay pacing, wall time for rotation and seeking |
+
+Recording the raw frame instead of a re-encoded struct means replay exercises the same parser and the same
+`apply_book_message()` as live trading. A test can then assert "replay rebuilds identical books", which checks
+the pipeline, not a second decoder.
+
+**Off the hot path.** The I/O thread can't write files. `Recorder::record()` copies header + frame into an
+**SPSC byte ring** ([spsc_byte_ring.hpp](src/recorder/spsc_byte_ring.hpp)): variable-length records in one
+preallocated 64 MiB buffer.
+- One producer (I/O thread), one consumer (recorder thread). `head_` and `tail_` sit on separate cache lines;
+  publishing is a release store, observing is an acquire load. Each side caches the other's position and
+  re-reads it only when the ring looks full or empty.
+- A record never straddles the end of the buffer: if it doesn't fit, a wrap marker is written and the record
+  starts at offset 0. So the consumer always gets one contiguous span, and the writer does one `fwrite`.
+- **Full ring = drop and count, never block.** A stalled disk must not stall trading. The sequence-number gap
+  makes the loss visible in the file.
+- Why not the existing `MpmcQueue`? Its cells are fixed-size values, so variable-length frames would need a heap
+  allocation per message. With one producer and one consumer, the simpler SPSC protocol is enough anyway.
+- The only allocation: the first frame of a new instrument assigns it a numeric id (one map insert per
+  instrument, ever).
+
+**Files.** `ticks-YYYYMMDD-HHMMSS-NNN.bin`, rotated at a size limit (1 GiB default) and at the UTC day boundary.
+Every file starts by repeating the instrument dictionary, so any file is readable on its own. A sidecar `.idx`
+holds one (wall time, offset) entry per second for seeking.
+
+**Damage handling** ([tick_log.cpp](src/recorder/tick_log.cpp)). The reader checks sync, length and CRC:
+- bad CRC or bad sync: skip, scan forward byte by byte to the next `TICK`, continue. One bad record costs one
+  record;
+- a length pointing past the end: if another sync marker follows, the length was damaged (corrupt, continue);
+  if not, the writer died mid-record (truncated, stop);
+- in replay, a skipped book change makes the next change fail its `prev_change_id` check, so the book is marked
+  invalid until the next snapshot rather than silently wrong. The existing gap logic does this for free.
+
+**Replay.** `deribit_engine --replay DIR [--speed 0|1|10]` drives the same `App::on_book` (strategy hook,
+WebSocket fan-out) as live data. `--speed 1` reproduces the original gaps using the recorded steady-clock
+times. Replay can't resubscribe, so after a gap a book stays invalid until the log's next snapshot.
+`ticktool verify DIR` exits non-zero on any corrupt, truncated or missing record.
+
 ## 5. How the numbers were measured (and what they don't mean)
 
 - **Offline numbers** (`engine_bench`) are pure CPU work: two passes per benchmark, untimed for ns/op and
@@ -366,7 +420,14 @@ The fake server now lives in [fake_deribit.hpp](tests/fake_deribit.hpp) so other
   to a real client against the fake server (portfolio notification → margin alert, positions poll →
   liquidation alert, repeated polls → no repeated alerts).
 
-`./build/unit_tests` runs all 66 tests in about 6 s; CI runs them under GCC, Clang ASan+UBSan and Clang TSan.
+- **[test_recorder.cpp](tests/test_recorder.cpp)** (9 tests): CRC-32 check value; the ring's wrap-around,
+  full and two-thread ordering (200k records, run under TSan); rotation with the dictionary repeated per file;
+  a damaged payload byte and a damaged length each skipped while their neighbours survive; truncation told
+  apart from corruption; index seek; drop accounting matching the sequence gaps; and **record → replay**
+  through a real client and the fake TLS server (snapshot, changes, a gap, the resync snapshot, trades)
+  rebuilding byte-identical books.
+
+`./build/unit_tests` runs all 75 tests; CI runs them under GCC, Clang ASan+UBSan and Clang TSan, and MSYS2 on Windows.
 
 ## 7. Interview questions to practise
 
@@ -450,6 +511,19 @@ The fake server now lives in [fake_deribit.hpp](tests/fake_deribit.hpp) so other
     hole: an instrument name or message with `$(...)` would run. Stdin keeps it as data.
 30. **Why not auto-flatten on a critical alert?** Acting on a false positive (a bad mark, a stale price) can cause
     the loss you're trying to avoid. Notify first; an opt-in kill switch with its own tests is the next step.
+
+31. **Why record raw frames rather than parsed structs?** Replay then runs the real parser and book code, so a
+    replay test checks the production pipeline. It also keeps fields you didn't think you'd need. The cost is
+    size (~375 bytes per change frame) and re-parsing on replay.
+32. **How does recording avoid slowing the hot path?** One memcpy into a preallocated SPSC ring; no allocation,
+    lock or system call. CRC and file I/O happen on the recorder thread. A full ring drops and counts.
+33. **Why drop instead of block when the ring is full?** A slow disk must never delay trading. The sequence
+    number still increments, so the file shows exactly where and how much was lost.
+34. **How do you detect a corrupt record, and what happens next?** CRC-32 over header and payload. On mismatch,
+    scan to the next sync marker and continue. If it was a book change, the next change fails its
+    `prev_change_id` check, so the book is invalid until a snapshot instead of being wrong.
+35. **SPSC vs MPMC?** With exactly one producer and one consumer, each index has a single writer, so no CAS is
+    needed: one release store to publish and one acquire load to observe. MPMC needs a CAS on a shared ticket.
 
 ## 8. Ideas for next steps
 

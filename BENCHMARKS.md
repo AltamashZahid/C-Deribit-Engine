@@ -121,6 +121,55 @@ How to read it:
   virtual NIC; the Windows host does the real Wi-Fi send outside what the engine can time.
 - Tick-to-ack is unchanged at ~220 ms: it's the India ↔ London round trip.
 
+## 5. Tick recorder and replay (December 2026)
+
+Machine: i5-13500H laptop (16 logical CPUs), Linux 6.18 under **WSL2**, GCC 15.2, Release build. Files written to
+the WSL2 ext4 disk.
+
+### Offline (`engine_bench 200000`, 3 runs)
+
+Frames are generated Deribit `book.BTC-PERPETUAL.100ms` changes, 6 levels each, mean 375 bytes, applied to a
+1000-level book.
+
+| Measurement | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| parse + apply, p50 / p99 | 1.4 / 3.4 µs | 1.4 / 3.0 µs | 1.6 / 3.1 µs |
+| parse + apply **+ record**, p50 / p99 | 1.5 / 2.4 µs | 1.5 / 2.1 µs | 1.5 / 2.0 µs |
+| `recorder.record()` alone, p50 / p99 | 112 / 615 ns | 112 / 615 ns | 112 / 599 ns |
+| Recorder sustained, producer waits for space (no drops) | 621k rec/s, 267 MB/s | 691k rec/s, 298 MB/s | 513k rec/s, 221 MB/s |
+| Replay at max speed, file → books (200,001 updates, 86 MB) | 308k msg/s | 339k msg/s | 269k msg/s |
+
+- Recording adds **about 0.1 µs at p50** to a warm parse + apply. The p99 with recording came out lower than
+  without in all three runs; that is run-order noise, not a speed-up.
+- When records are offered faster than the disk can take them (the untimed flood loop offers ~3M records/s), the
+  ring fills and **records are dropped, never blocked**: ~22% of 800k in that loop. That's the design working;
+  the sustained row is the real write capacity, about 500–700k records/s, against a live feed of tens per second.
+- Replay costs ~3–4 µs per message, more than parse + apply alone, because it also reads the file, checks the
+  CRC (byte-wise table, ~375 bytes) and copies the payload.
+
+### Live Deribit Testnet
+
+5 instruments (BTC-PERPETUAL, ETH-PERPETUAL, BTC_USDC-PERPETUAL, ETH_USDC-PERPETUAL, SOL_USDC-PERPETUAL),
+`book.*.100ms` plus trades, `deribit_engine --no-cli --duration 150 --subscribe ...` with and without `--record`,
+**alternating** so a change in Testnet traffic doesn't masquerade as recording cost. Metric: `md parse+apply`,
+frame received → book updated (recording happens inside that window).
+
+| Run | Updates | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|
+| Round 1, without recording | 1,897 | 25.9 µs | 49.7 µs | 101 µs |
+| Round 1, with `--record` | 1,913 | 34.3 µs | 53.8 µs | 112 µs |
+| Round 2, without recording | 1,879 | 30.0 µs | 47.6 µs | 101 µs |
+| Round 2, with `--record` | 1,852 | 33.3 µs | 52.7 µs | 141 µs |
+
+- **Live, recording costs about 3–8 µs at p50**, far more than the 0.1 µs offline. Live updates arrive tens of
+  milliseconds apart, so each one runs on cold caches: the frame copy, the ring's cache lines and the recorder's
+  state all miss. An earlier pair of 180 s runs (before the ring was pre-faulted) showed the same gap
+  (29.4 → 35.3 µs p50), so first-touch page faults were not the main cause. The recorder thread waking every
+  0.5 ms to poll is another candidate. Attributing it properly needs per-stage timestamps (Phase 3).
+- Each recorded session: ~2,300 records in 150 s, **0 dropped**, `ticktool verify` OK.
+- Replaying a 180 s recording (2,496 records: 5 snapshots, 2,060 changes, 426 trades) at max speed took 10 ms and
+  rebuilt all 5 books as valid; `--speed 1` replays it in real time (10 s of log in 10.1 s).
+
 ## Design decisions these measurements drove
 
 | Finding | Change |

@@ -35,6 +35,9 @@ public:
     explicit SpscByteRing(std::size_t capacity) : cap_(capacity), mask_(capacity - 1), buf_(new std::byte[capacity]) {
         if (capacity < 64 || (capacity & (capacity - 1)) != 0)
             throw std::invalid_argument("SpscByteRing capacity must be a power of two >= 64");
+        // Touch every page now, so the producer never takes a first-touch page fault on
+        // the hot path (the OS maps fresh allocations lazily).
+        std::memset(buf_.get(), 0, capacity);
     }
     SpscByteRing(const SpscByteRing&) = delete;
     SpscByteRing& operator=(const SpscByteRing&) = delete;
