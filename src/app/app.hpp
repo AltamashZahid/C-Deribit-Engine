@@ -15,6 +15,7 @@
 #include "common/latency_histogram.hpp"
 #include "deribit/client.hpp"
 #include "deribit/order_book.hpp"
+#include "recorder/recorder.hpp"
 #include "risk/notifier.hpp"
 #include "risk/risk_monitor.hpp"
 #include "server/md_server.hpp"
@@ -48,6 +49,8 @@ struct App {
     std::unique_ptr<risk::RiskMonitor> risk;   // null when RISK_ENABLED=false
     std::vector<std::string> risk_currencies;  // watched only with credentials
     bool risk_watching = false;
+    // Tick recorder (--record). Declared before `client`: the client's I/O thread feeds it.
+    std::unique_ptr<rec::Recorder> recorder;
     std::unique_ptr<deribit::Client> client;  // null in --synthetic mode
     // Pluggable strategy host, created with the client (so also null in --synthetic mode).
     // Declared after `client`: it must be destroyed first.

@@ -29,6 +29,7 @@
 #include "common/rate_limiter.hpp"
 #include "common/time.hpp"
 #include "deribit/book_feed.hpp"
+#include "recorder/recorder.hpp"
 #include "deribit/tls_roots.hpp"
 
 namespace de::deribit {
@@ -189,6 +190,8 @@ struct ClientImpl {
     Client::NotificationHandler notification_handler;
     Client::StateHandler state_handler;
     Client::TimerHandler timer_handler;
+    rec::Recorder* recorder = nullptr;
+    std::string_view current_frame;  // raw bytes of the frame being handled (valid during handle_frame)
     std::chrono::milliseconds timer_period{0};
 
     LatencyHistogram order_lat, rpc_lat, md_lat, t2s_lat, socket_lat;
@@ -449,6 +452,7 @@ struct ClientImpl {
     }
 
     void handle_frame(std::string_view frame, std::int64_t recv_ns) {
+        current_frame = frame;
         json::monotonic_resource mr(arena.get(), kArenaBytes);
         boost::system::error_code ec;
         json::value v = json::parse(frame, ec, &mr);
@@ -520,7 +524,38 @@ struct ClientImpl {
         complete(p.req, std::move(r));
     }
 
+    static std::int64_t int_field(const json::object* o, std::string_view key) {
+        const json::value* v = o ? o->if_contains(key) : nullptr;
+        if (!v) return 0;
+        if (v->is_int64()) return v->get_int64();
+        if (v->is_uint64()) return static_cast<std::int64_t>(v->get_uint64());
+        if (v->is_double()) return static_cast<std::int64_t>(v->get_double());
+        return 0;
+    }
+
+    // Hands the raw frame to the recorder, tagged with its type and Deribit's timestamp.
+    // Allocation-free (after an instrument's first frame) and non-blocking.
+    void record_frame(std::string_view channel, const json::value& data, std::int64_t recv_ns) {
+        rec::MsgType type;
+        std::int64_t exch_ts = 0;
+        if (channel.starts_with("book.")) {
+            const auto* o = data.if_object();
+            const json::value* t = o ? o->if_contains("type") : nullptr;
+            type = t && t->is_string() && t->get_string() == "snapshot" ? rec::MsgType::BookSnapshot
+                                                                         : rec::MsgType::BookChange;
+            exch_ts = int_field(o, "timestamp");
+        } else if (channel.starts_with("trades.")) {
+            type = rec::MsgType::Trade;
+            const auto* a = data.if_array();
+            if (a && !a->empty()) exch_ts = int_field(a->front().if_object(), "timestamp");
+        } else {
+            return;
+        }
+        recorder->record(type, instrument_of_channel(channel), exch_ts, recv_ns, current_frame);
+    }
+
     void on_subscription(std::string_view channel, const json::value& data, std::int64_t recv_ns) {
+        if (recorder) record_frame(channel, data, recv_ns);
         if (!channel.starts_with("book.")) {
             if (notification_handler) {
                 try {
@@ -1168,6 +1203,8 @@ Client::~Client() { stop(); }
 void Client::set_book_handler(BookHandler handler) { impl_->book_handler = std::move(handler); }
 void Client::set_notification_handler(NotificationHandler handler) { impl_->notification_handler = std::move(handler); }
 void Client::set_state_handler(StateHandler handler) { impl_->state_handler = std::move(handler); }
+void Client::set_recorder(rec::Recorder* recorder) { impl_->recorder = recorder; }
+
 void Client::set_timer_handler(TimerHandler handler, std::chrono::milliseconds period) {
     impl_->timer_handler = std::move(handler);
     impl_->timer_period = period;

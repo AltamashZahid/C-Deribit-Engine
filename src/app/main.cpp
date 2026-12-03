@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "app/app.hpp"
+#include "recorder/replayer.hpp"
 #include "common/logger.hpp"
 #include "common/time.hpp"
 #include "server/book_message.hpp"
@@ -32,6 +33,11 @@ struct Args {
     std::size_t depth = 10;
     int port = -1;
     std::vector<std::string> subscribe;
+    std::string record_dir;
+    std::uint64_t record_max_mb = 1024;
+    std::string replay_path;
+    double replay_speed = 0;  // 0 = max
+    std::int64_t replay_from_s = 0;
 };
 
 void usage() {
@@ -44,7 +50,12 @@ void usage() {
         "  --depth N           levels per side in published book messages (default 10)\n"
         "  --port N            market data server port (overrides MD_SERVER_PORT)\n"
         "  --synthetic RATE    no Deribit: publish a synthetic SYN-PERP book at RATE msg/s\n"
-        "                      (0 = as fast as possible) to load-test the server");
+        "                      (0 = as fast as possible) to load-test the server\n"
+        "  --record DIR        record every book and trade frame to a tick log in DIR\n"
+        "  --record-max-mb N   rotate tick log files at N MiB (default 1024; also rotates daily)\n"
+        "  --replay PATH       no Deribit: replay a tick log file or directory through the engine\n"
+        "  --speed X           replay speed: 0 = as fast as possible (default), 1 = original timing\n"
+        "  --replay-from SEC   start the replay at this Unix time (books resume at the next snapshot)");
 }
 
 Args parse_args(int argc, char** argv) {
@@ -62,6 +73,11 @@ Args parse_args(int argc, char** argv) {
         else if (arg == "--depth") a.depth = static_cast<std::size_t>(std::stoul(need(i)));
         else if (arg == "--port") a.port = std::stoi(need(i));
         else if (arg == "--synthetic") a.synthetic_rate = std::stod(need(i));
+        else if (arg == "--record") a.record_dir = need(i);
+        else if (arg == "--record-max-mb") a.record_max_mb = std::stoull(need(i));
+        else if (arg == "--replay") a.replay_path = need(i);
+        else if (arg == "--speed") a.replay_speed = std::stod(need(i));
+        else if (arg == "--replay-from") a.replay_from_s = std::stoll(need(i));
         else if (arg == "--help" || arg == "-h") {
             usage();
             std::exit(0);
@@ -173,7 +189,15 @@ int main(int argc, char** argv) {
         app.risk_currencies = split_currencies(cfg.risk_currencies);
     }
 
-    const bool synthetic = args.synthetic_rate >= 0;
+    const bool replay = !args.replay_path.empty();
+    const bool synthetic = args.synthetic_rate >= 0 || replay;  // no Deribit connection in either mode
+    if (!args.record_dir.empty() && !synthetic) {
+        rec::RecorderOptions ro;
+        ro.dir = args.record_dir;
+        ro.max_file_bytes = args.record_max_mb << 20;
+        app.recorder = std::make_unique<rec::Recorder>(ro);
+        app.recorder->start();
+    }
     if (!synthetic) {
         deribit::ClientOptions o;
         o.host = cfg.deribit_host;
@@ -190,6 +214,7 @@ int main(int argc, char** argv) {
         o.rpc_rate_per_sec = cfg.rpc_rate_per_sec;
         o.rpc_burst = cfg.rpc_burst;
         app.client = std::make_unique<deribit::Client>(std::move(o));
+        if (app.recorder) app.client->set_recorder(app.recorder.get());
         app.strategies = std::make_unique<strategy::StrategyRunner>(*app.client);
         app.client->set_book_handler([&app](const OrderBook& b, std::int64_t recv_ns) { app.on_book(b, recv_ns); });
         app.client->set_notification_handler([&app](std::string_view ch, const boost::json::value& data,
@@ -227,8 +252,42 @@ int main(int argc, char** argv) {
     std::printf("market data server: ws://%s:%u\n", cfg.server_bind.c_str(), static_cast<unsigned>(app.server->port()));
 
     std::atomic<bool> stop_synthetic{false};
+    std::atomic<bool> replay_done{false};
     std::thread synthetic_thread;
-    if (synthetic) {
+    if (replay) {
+        std::printf("replay: %s at %s\n", args.replay_path.c_str(),
+                    args.replay_speed > 0 ? (std::to_string(args.replay_speed) + "x original timing").c_str() : "max speed");
+        synthetic_thread = std::thread([&] {
+            rec::ReplayOptions ro;
+            ro.path = args.replay_path;
+            ro.speed = args.replay_speed;
+            ro.from_wall_ns = args.replay_from_s * 1'000'000'000LL;
+            rec::Replayer replayer(
+                ro, [&app](const OrderBook& b, std::int64_t t) { app.on_book(b, t); },
+                [&app](std::string_view ch, const boost::json::value& d, std::int64_t t) { app.on_notification(ch, d, t); });
+            try {
+                const auto r = replayer.run(&stop_synthetic);
+                const double secs = static_cast<double>(r.elapsed_ns) / 1e9;
+                const auto frames = r.book_updates + r.book_gaps + r.notifications;
+                std::printf("\nreplay done: %llu file(s), %llu records, %llu book updates (%llu snapshots), %llu trades/other, "
+                            "%llu book gaps, %llu corrupt, %llu truncated, %llu missing; %.3f s = %.0f frames/s\n",
+                            static_cast<unsigned long long>(r.files), static_cast<unsigned long long>(r.records),
+                            static_cast<unsigned long long>(r.book_updates), static_cast<unsigned long long>(r.snapshots),
+                            static_cast<unsigned long long>(r.notifications), static_cast<unsigned long long>(r.book_gaps),
+                            static_cast<unsigned long long>(r.corrupt), static_cast<unsigned long long>(r.truncated),
+                            static_cast<unsigned long long>(r.missing), secs, secs > 0 ? static_cast<double>(frames) / secs : 0.0);
+                for (const auto& [inst, book] : replayer.books()) {
+                    const auto bid = book.best_bid(), ask = book.best_ask();
+                    std::printf("  %-28s %s change_id=%lld bid=%g ask=%g\n", inst.c_str(), book.valid() ? "valid  " : "INVALID",
+                                static_cast<long long>(book.change_id()), bid ? bid->price : 0.0, ask ? ask->price : 0.0);
+                }
+                std::fflush(stdout);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "replay failed: %s\n", e.what());
+            }
+            replay_done = true;
+        });
+    } else if (synthetic) {
         std::printf("synthetic mode: publishing SYN-PERP at %s\n",
                     args.synthetic_rate > 0 ? (std::to_string(static_cast<long long>(args.synthetic_rate)) + " msg/s").c_str()
                                             : "max rate");
@@ -256,7 +315,7 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         const auto start = std::chrono::steady_clock::now();
-        while (!g_interrupted.load()) {
+        while (!g_interrupted.load() && !(replay && replay_done.load())) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (args.duration_s > 0 && std::chrono::steady_clock::now() - start >= std::chrono::seconds(args.duration_s)) break;
         }
@@ -268,6 +327,7 @@ int main(int argc, char** argv) {
     app.stop_strategy();  // on_stop runs while the connection is still up (e.g. to cancel orders)
     app.server->stop();
     if (app.client) app.client->stop();
+    if (app.recorder) app.recorder->stop();  // writes what is still queued
     app.notifier->stop();  // delivers alerts still queued
     LOG_INFO("deribit_engine stopped");
     Logger::instance().stop();

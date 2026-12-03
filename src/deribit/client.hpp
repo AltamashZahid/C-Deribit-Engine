@@ -17,6 +17,10 @@
 #include "common/latency_histogram.hpp"
 #include "deribit/order_book.hpp"
 
+namespace de::rec {
+class Recorder;
+}
+
 namespace de::deribit {
 
 // Error codes produced locally. Negative so they never collide with Deribit's codes.
@@ -174,6 +178,10 @@ public:
     void set_state_handler(StateHandler handler);
     // Periodic callback on the I/O thread, independent of the connection state.
     void set_timer_handler(TimerHandler handler, std::chrono::milliseconds period);
+    // Records every book.* and trades.* frame (raw bytes, before it is applied) to a tick log.
+    // Set before start(); the recorder must outlive the client. Recording runs on the I/O
+    // thread and never blocks it (see rec::Recorder).
+    void set_recorder(rec::Recorder* recorder);
 
     void start();
     void stop();  // graceful close, fails outstanding requests, joins the I/O thread

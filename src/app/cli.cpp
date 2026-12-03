@@ -25,9 +25,15 @@ using deribit::RpcResult;
 
 // ---- App ------------------------------------------------------------------------------------
 
+// While recording, every streamed book also streams its trades, so the log has both.
+static std::string trades_channel(const std::string& instrument) { return "trades." + instrument + ".100ms"; }
+
 void App::acquire_book(const std::string& instrument) {
     std::lock_guard lock(sub_mu);
-    if (sub_refs[instrument]++ == 0 && client) client->subscribe_book(instrument);
+    if (sub_refs[instrument]++ == 0 && client) {
+        client->subscribe_book(instrument);
+        if (recorder) client->subscribe(trades_channel(instrument));
+    }
 }
 
 void App::release_book(const std::string& instrument) {
@@ -36,7 +42,10 @@ void App::release_book(const std::string& instrument) {
     if (it == sub_refs.end()) return;
     if (--it->second <= 0) {
         sub_refs.erase(it);
-        if (client) client->unsubscribe_book(instrument);
+        if (client) {
+            client->unsubscribe_book(instrument);
+            if (recorder) client->unsubscribe(trades_channel(instrument));
+        }
     }
 }
 
@@ -134,6 +143,13 @@ void App::print_stats() {
     if (strategies)
         std::printf("strategy: active=%s errors=%llu\n", strategies->active() ? "yes" : "no",
                     static_cast<unsigned long long>(strategies->errors()));
+    if (recorder) {
+        const auto& rs = recorder->stats();
+        std::printf("recorder: written=%llu dropped=%llu bytes=%llu files=%llu errors=%llu\n",
+                    static_cast<unsigned long long>(rs.written.load()), static_cast<unsigned long long>(rs.dropped.load()),
+                    static_cast<unsigned long long>(rs.bytes.load()), static_cast<unsigned long long>(rs.files.load()),
+                    static_cast<unsigned long long>(rs.write_errors.load()));
+    }
     if (risk && notifier)
         std::printf("risk: worst=%s alerts=%llu delivered=%llu dropped=%llu\n",
                     std::string(risk::to_string(risk->worst())).c_str(),
@@ -266,6 +282,7 @@ constexpr const char* kHelp = R"(commands:
   risk test                                send a test alert through every channel
   risk set <limit> <value>                 change a limit, e.g. risk set margin_warn 0.4 (names: see 'risk')
   risk reset                               forget the session peak equity (e.g. after a withdrawal)
+  recorder                                 tick recorder status (start with --record DIR)
   stats                                    latency histograms and counters
   reset                                    clear latency histograms
   log <debug|info|warn|error>              change log level
@@ -531,6 +548,15 @@ void handle(App& app, const std::vector<std::string>& w, const std::string& line
         } else {
             std::puts("unknown level");
         }
+    } else if (cmd == "recorder") {
+        if (!app.recorder) return (void)std::puts("not recording (start with --record DIR)");
+        const auto& rs = app.recorder->stats();
+        std::printf("dir:      %s\nfile:     %s\n", app.recorder->dir().c_str(), app.recorder->current_file().c_str());
+        std::printf("records:  offered=%llu written=%llu dropped=%llu\n", static_cast<unsigned long long>(rs.offered.load()),
+                    static_cast<unsigned long long>(rs.written.load()), static_cast<unsigned long long>(rs.dropped.load()));
+        std::printf("bytes:    %llu in %llu file(s); ring in use %zu bytes; write errors %llu\n",
+                    static_cast<unsigned long long>(rs.bytes.load()), static_cast<unsigned long long>(rs.files.load()),
+                    app.recorder->ring_used(), static_cast<unsigned long long>(rs.write_errors.load()));
     } else if (cmd == "risk") {
         risk_command(app, w);
     } else if (!needs_client(app)) {
