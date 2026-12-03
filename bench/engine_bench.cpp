@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
+#include <filesystem>
 #include <format>
 #include <random>
 #include <string>
@@ -21,6 +22,9 @@
 #include "common/time.hpp"
 #include "deribit/book_feed.hpp"
 #include "deribit/order_book.hpp"
+#include "recorder/recorder.hpp"
+#include "recorder/replayer.hpp"
+#include "recorder/tick_log.hpp"
 #include "server/book_message.hpp"
 
 using namespace de;
@@ -197,6 +201,102 @@ void bench_logger(const std::string& path) {
     Logger::instance().stop();
     std::printf("%-36s dropped=%llu\n", "", static_cast<unsigned long long>(Logger::instance().dropped()));
 }
+// Tick recorder: what recording adds to the market-data path, and how fast a log replays.
+void bench_recorder(int n) {
+    namespace fs = std::filesystem;
+    const auto frames = make_change_frames(n, 6);
+    std::size_t total_bytes = 0;
+    for (const auto& f : frames) total_bytes += f.size();
+    std::printf("  (frames: %d, mean %.0f bytes)\n", n, static_cast<double>(total_bytes) / n);
+    const auto base = fs::temp_directory_path() / ("de_bench_rec_" + std::to_string(now_ns()));
+    std::vector<unsigned char> arena(1 << 20);
+    OrderBook book;
+    {
+        rec::RecorderOptions ro;
+        ro.dir = (base / "record").string();
+        rec::Recorder recorder(ro);
+        recorder.start();
+        measure("recorder.record() alone", n, no_reset, [&](int i) {
+            recorder.record(rec::MsgType::BookChange, "BTC-PERPETUAL", 1791497024149, now_ns(), frames[i]);
+        });
+        measure("parse + apply + record", n, [&] { book = make_book(1000); },
+                [&](int i) {
+                    boost::json::monotonic_resource mr(arena.data(), arena.size());
+                    json::value v = json::parse(frames[i], &mr);
+                    const auto& data = v.as_object().at("params").as_object().at("data").as_object();
+                    keep(static_cast<double>(deribit::apply_book_message(book, data) == deribit::BookApply::Applied));
+                    recorder.record(rec::MsgType::BookChange, "BTC-PERPETUAL", 1791497024149, now_ns(), frames[i]);
+                });
+        recorder.stop();
+        const auto& st = recorder.stats();
+        std::printf("  recorder: offered=%llu written=%llu dropped=%llu bytes=%llu (64 MiB ring)\n",
+                    static_cast<unsigned long long>(st.offered.load()), static_cast<unsigned long long>(st.written.load()),
+                    static_cast<unsigned long long>(st.dropped.load()), static_cast<unsigned long long>(st.bytes.load()));
+    }
+    // Sustained write throughput: the producer waits for ring space instead of dropping,
+    // so this is how fast the recorder thread can move records to disk.
+    {
+        rec::RecorderOptions ro;
+        ro.dir = (base / "sustained").string();
+        rec::Recorder recorder(ro);
+        recorder.start();
+        const auto t0 = now_ns();
+        for (int i = 0; i < n; ++i)
+            while (!recorder.record(rec::MsgType::BookChange, "BTC-PERPETUAL", 1791497024149, now_ns(), frames[i]))
+                std::this_thread::yield();
+        recorder.stop();  // includes flushing the tail to disk
+        const double secs = static_cast<double>(now_ns() - t0) / 1e9;
+        const auto& st = recorder.stats();
+        std::printf("%-36s %9.0f recs/s  %6.0f MB/s   (written=%llu, retries on full=%llu)\n",
+                    "recorder sustained (no drops)", static_cast<double>(st.written.load()) / secs,
+                    static_cast<double>(st.bytes.load()) / 1e6 / secs, static_cast<unsigned long long>(st.written.load()),
+                    static_cast<unsigned long long>(st.dropped.load()));
+    }
+    // Replay throughput: a 1000-level snapshot, then the n changes, replayed at max speed.
+    {
+        rec::WriterOptions wo;
+        wo.dir = (base / "replay").string();
+        rec::TickLogWriter w(wo);
+        rec::RecordHeader h;
+        h.type = static_cast<std::uint16_t>(rec::MsgType::InstrumentDef);
+        h.instrument_id = 1;
+        h.seq = 1;
+        h.wall_ns = wall_ns();
+        const std::string name = "BTC-PERPETUAL";
+        w.write(h, {reinterpret_cast<const std::byte*>(name.data()), name.size()});
+        std::string bids, asks;
+        for (int i = 0; i < 1000; ++i) {
+            bids += std::format(R"({}["new",{},{}])", i ? "," : "", 80000.0 - 0.5 * i, 10 * (i + 1));
+            asks += std::format(R"({}["new",{},{}])", i ? "," : "", 80000.5 + 0.5 * i, 10 * (i + 1));
+        }
+        const std::string snap = std::format(
+            R"({{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"book.BTC-PERPETUAL.100ms","data":{{"type":"snapshot","timestamp":1791497024149,"instrument_name":"BTC-PERPETUAL","change_id":1,"bids":[{}],"asks":[{}]}}}}}})",
+            bids, asks);
+        auto put = [&](rec::MsgType type, std::uint64_t seq, const std::string& f) {
+            h.type = static_cast<std::uint16_t>(type);
+            h.seq = seq;
+            h.recv_ns = static_cast<std::int64_t>(seq) * 1000;
+            w.write(h, {reinterpret_cast<const std::byte*>(f.data()), f.size()});
+        };
+        put(rec::MsgType::BookSnapshot, 2, snap);
+        for (int i = 0; i < n; ++i) put(rec::MsgType::BookChange, static_cast<std::uint64_t>(i) + 3, frames[i]);
+        w.close();
+        rec::ReplayOptions ro;
+        ro.path = wo.dir;
+        std::uint64_t seen = 0;
+        rec::Replayer replayer(ro, [&](const OrderBook&, std::int64_t) { ++seen; });
+        const auto r = replayer.run();
+        const double secs = static_cast<double>(r.elapsed_ns) / 1e9;
+        std::printf("%-36s %9.1f ns/msg %11.0f msgs/s   (%llu updates, %llu gaps, %llu corrupt, %.1f MB read)\n",
+                    "replay at max speed (file -> books)", static_cast<double>(r.elapsed_ns) / static_cast<double>(r.book_updates),
+                    static_cast<double>(r.book_updates) / secs, static_cast<unsigned long long>(r.book_updates),
+                    static_cast<unsigned long long>(r.book_gaps), static_cast<unsigned long long>(r.corrupt),
+                    static_cast<double>(w.bytes_written()) / 1e6);
+        keep(static_cast<double>(seen));
+    }
+    std::error_code ec;
+    fs::remove_all(base, ec);
+}
 
 void bench_clock(int n) {
     std::int64_t sum = 0;
@@ -219,5 +319,6 @@ int main(int argc, char** argv) {
     bench_queue(iterations);
     bench_histogram(iterations);
     bench_logger("engine_bench.log");
+    bench_recorder(iterations);
     return 0;
 }
